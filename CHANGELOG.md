@@ -13,12 +13,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Network byte order (big-endian) for key version header to ensure cross-platform compatibility
 - `encrypt.enable` check in `cipher_key_reencrypt_data(text, text, text)` for consistency with batch version
 - Error code reference documentation in README
+- Log masking documentation in CLAUDE.md for contributors
 
 ### Changed
 - Key version header now uses network byte order (big-endian) instead of native endianness
 
 ### Fixed
 - Missing `encrypt.enable` check in full re-encryption function
+
+### Security
+- Fixed log masking for v4.0 API functions: `encrypt.register_key()` and `encrypt.blind_index()` 
+  were not being masked in PostgreSQL logs (STATEMENT, CONTEXT). DEK, passphrase, and HMAC key
+  arguments could leak into server logs on validation errors. The emit_log_hook regex now
+  includes all sensitive functions: `register_key`, `load_key`, `blind_index`, plus legacy
+  `register_cipher_key`, `load_key_by_version`, `enc_store_key`, `enc_store_prv_key`.
 
 ## [3.0] - 2025-03-01
 
