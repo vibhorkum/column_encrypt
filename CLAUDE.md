@@ -93,6 +93,47 @@ regex = CStringGetTextDatum("((\"?[A-Za-z_][A-Za-z0-9_]*\"?[[:space:]]*\\.[[:spa
 3. Test by intentionally causing an error (e.g., short DEK) and checking server logs
 4. Document the new function in this section
 
+### Log Masking for INSERT/UPDATE Data
+
+**Important**: The function call masking above only protects API function arguments.
+INSERT/UPDATE statements with plaintext values in encrypted columns will leak to logs:
+
+```sql
+-- THIS LEAKS TO LOGS:
+INSERT INTO patients (ssn) VALUES ('123-45-6789');
+-- Log shows: STATEMENT: INSERT INTO patients (ssn) VALUES ('123-45-6789');
+```
+
+**Solution**: Enable `encrypt.mask_query_literals` to mask ALL string literals:
+
+```sql
+-- Enable for current session (requires superuser)
+SET encrypt.mask_query_literals = on;
+
+-- Or enable globally in postgresql.conf:
+-- encrypt.mask_query_literals = on
+```
+
+When enabled, logs show:
+```
+STATEMENT: INSERT INTO patients (ssn) VALUES ('***');
+```
+
+**Trade-offs**:
+- `encrypt.mask_query_literals = on`: Masks ALL string literals (reduced observability)
+- `encrypt.mask_query_literals = off` (default): Full observability but sensitive data may leak
+
+**Best practices for production**:
+1. Enable `encrypt.mask_query_literals = on` in `postgresql.conf` for databases with encrypted columns
+2. Use parameterized queries / prepared statements where possible
+3. Consider setting `log_statement = 'ddl'` instead of `'all'` to reduce logged queries
+4. Audit log retention policies for compliance
+
+**Alternative approaches** (application-level):
+- Use prepared statements with bound parameters (parameters logged separately if at all)
+- Perform sensitive INSERTs through a SECURITY DEFINER wrapper function
+- Use `SET LOCAL log_statement = 'none'` around sensitive operations (not recommended)
+
 ### Privilege Model for SECURITY DEFINER Functions
 
 When SECURITY DEFINER functions need to check caller privileges:

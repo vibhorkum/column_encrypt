@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `encrypt.enable` check in `cipher_key_reencrypt_data(text, text, text)` for consistency with batch version
 - Error code reference documentation in README
 - Log masking documentation in CLAUDE.md for contributors
+- Documentation for INSERT/UPDATE log masking via `encrypt.mask_query_literals` GUC in README and CLAUDE.md
 
 ### Changed
 - Key version header now uses network byte order (big-endian) instead of native endianness
