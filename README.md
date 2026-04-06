@@ -225,6 +225,22 @@ In each new session, load the DEK into session memory before accessing encrypted
 SELECT encrypt.load_key('my-master-passphrase');
 ```
 
+### Step 2.5 — Enable INSERT/UPDATE log masking (recommended for production)
+
+By default, INSERT/UPDATE statements with plaintext values will appear in PostgreSQL logs. To prevent sensitive data leakage, enable literal masking:
+
+```sql
+-- Enable for the session (requires superuser)
+SET encrypt.mask_query_literals = on;
+
+-- Or enable globally in postgresql.conf (recommended):
+-- encrypt.mask_query_literals = on
+```
+
+When enabled, `INSERT INTO t(ssn) VALUES('123-45-6789')` appears in logs as `INSERT INTO t(ssn) VALUES('***')`.
+
+**Note**: This masks ALL string literals in logs, which reduces observability. For production systems handling sensitive data, this trade-off is usually acceptable.
+
 ### Step 3 — Create a table with encrypted columns and insert data
 
 ```sql

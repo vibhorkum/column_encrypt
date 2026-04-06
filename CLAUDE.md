@@ -58,6 +58,82 @@ PostgreSQL must be running with `shared_preload_libraries = 'column_encrypt'` in
 6. **Effective Role Privilege Checks**: Functions like `rotate()` and `verify()` check
    privileges against the effective role, honoring `SET ROLE` privilege reduction
 
+### Log Masking for Sensitive Functions
+
+The extension uses `emit_log_hook` to mask sensitive function calls in PostgreSQL logs.
+This prevents DEKs, passphrases, and HMAC keys from appearing in:
+- `STATEMENT` (the original SQL query)
+- `CONTEXT` (PL/pgSQL function call context)
+- `DETAIL`, `internalquery`, and `message` fields
+
+**Sensitive functions that MUST be masked** (take secret arguments):
+
+| Function | Secret Parameters | Notes |
+|----------|-------------------|-------|
+| `encrypt.register_key(dek, passphrase, ...)` | DEK, passphrase | v4.0 API |
+| `encrypt.load_key(passphrase, ...)` | passphrase | v4.0 API |
+| `encrypt.blind_index(value, hmac_key)` | hmac_key | v4.0 API |
+| `register_cipher_key(...)` | DEK, passphrase | Legacy v2/v3 |
+| `load_key_by_version(passphrase, ...)` | passphrase | Legacy v3 |
+| `enc_store_key(key, ...)` | DEK | Internal C function |
+| `enc_store_prv_key(key, ...)` | DEK | Internal C function |
+
+**Non-sensitive functions** (no secret arguments, should remain visible in logs):
+- `encrypt.unload_key()`, `encrypt.activate_key()`, `encrypt.revoke_key()`
+- `encrypt.rotate()`, `encrypt.verify()`, `encrypt.keys()`, `encrypt.status()`
+
+**Implementation** (in `column_encrypt.c`, `suppress_keylog_hook`):
+```c
+regex = CStringGetTextDatum("((\"?[A-Za-z_][A-Za-z0-9_]*\"?[[:space:]]*\\.[[:space:]]*)*\"?(register_cipher_key|register_key|load_key_by_version|load_key|enc_store_key|enc_store_prv_key|blind_index)\"?[[:space:]]*\\([^\\)]*\\))");
+```
+
+**When adding new sensitive API functions**:
+1. Add the function name to the regex alternation group in `suppress_keylog_hook`
+2. The regex supports optional schema prefix (`encrypt.function_name`)
+3. Test by intentionally causing an error (e.g., short DEK) and checking server logs
+4. Document the new function in this section
+
+### Log Masking for INSERT/UPDATE Data
+
+**Important**: The function call masking above only protects API function arguments.
+INSERT/UPDATE statements with plaintext values in encrypted columns will leak to logs:
+
+```sql
+-- THIS LEAKS TO LOGS:
+INSERT INTO patients (ssn) VALUES ('123-45-6789');
+-- Log shows: STATEMENT: INSERT INTO patients (ssn) VALUES ('123-45-6789');
+```
+
+**Solution**: Enable `encrypt.mask_query_literals` to mask ALL string literals:
+
+```sql
+-- Enable for current session (requires superuser)
+SET encrypt.mask_query_literals = on;
+
+-- Or enable globally in postgresql.conf:
+-- encrypt.mask_query_literals = on
+```
+
+When enabled, logs show:
+```
+STATEMENT: INSERT INTO patients (ssn) VALUES ('***');
+```
+
+**Trade-offs**:
+- `encrypt.mask_query_literals = on`: Masks ALL string literals (reduced observability)
+- `encrypt.mask_query_literals = off` (default): Full observability but sensitive data may leak
+
+**Best practices for production**:
+1. Enable `encrypt.mask_query_literals = on` in `postgresql.conf` for databases with encrypted columns
+2. Use parameterized queries / prepared statements where possible
+3. Consider setting `log_statement = 'ddl'` instead of `'all'` to reduce logged queries
+4. Audit log retention policies for compliance
+
+**Alternative approaches** (application-level):
+- Use prepared statements with bound parameters (parameters logged separately if at all)
+- Perform sensitive INSERTs through a SECURITY DEFINER wrapper function
+- Use `SET LOCAL log_statement = 'none'` around sensitive operations (not recommended)
+
 ### Privilege Model for SECURITY DEFINER Functions
 
 When SECURITY DEFINER functions need to check caller privileges:

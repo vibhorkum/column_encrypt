@@ -337,7 +337,17 @@ suppress_keylog_hook(ErrorData *edata)
 		/* Only allocate regex/mask/flag when mask_key_log is enabled */
 		if (mask_key_log)
 		{
-			regex = CStringGetTextDatum("((\"?[A-Za-z_][A-Za-z0-9_]*\"?[[:space:]]*\\.[[:space:]]*)*\"?(register_cipher_key|load_key_by_version|load_key|enc_store_key|enc_store_prv_key)\"?[[:space:]]*\\([^\\)]*\\))");
+			/*
+			 * Mask sensitive key-management function calls in log messages.
+			 * This includes both legacy (v2/v3) and current (v4+) API functions:
+			 * - register_cipher_key: legacy key registration
+			 * - register_key: v4+ key registration (takes DEK + passphrase)
+			 * - load_key_by_version: legacy versioned key loading
+			 * - load_key: key loading (takes passphrase)
+			 * - enc_store_key, enc_store_prv_key: internal C functions
+			 * - blind_index: HMAC-based blind index (takes HMAC secret key)
+			 */
+			regex = CStringGetTextDatum("((\"?[A-Za-z_][A-Za-z0-9_]*\"?[[:space:]]*\\.[[:space:]]*)*\"?(register_cipher_key|register_key|load_key_by_version|load_key|enc_store_key|enc_store_prv_key|blind_index)\"?[[:space:]]*\\([^\\)]*\\))");
 			mask = CStringGetTextDatum("column_encrypt_sensitive_call(*****)");
 			flag = CStringGetTextDatum("gi");
 		}
