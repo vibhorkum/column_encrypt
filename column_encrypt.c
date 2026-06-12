@@ -8,7 +8,6 @@
 #include "utils/palloc.h"
 #include "utils/builtins.h"
 #include "utils/bytea.h"
-#include "commands/explain.h"
 #include "tcop/tcopprot.h"
 #include "mb/pg_wchar.h"
 #include "access/hash.h"
@@ -17,7 +16,27 @@
 #include "catalog/pg_collation.h"
 #include "utils/array.h"
 
-#ifdef PG_MODULE_MAGIC
+/*
+ * VARDATA_ANY/SET_VARSIZE and friends were split into varatt.h in PG 16.
+ * They are still reachable transitively via postgres.h, but include the
+ * header explicitly on PG 16+ so we do not depend on transitive includes
+ * being preserved in future major versions (e.g. PG 19 header hygiene).
+ */
+#if PG_VERSION_NUM >= 160000
+#include "varatt.h"
+#endif
+
+/*
+ * PG 18 introduced PG_MODULE_MAGIC_EXT, which lets a module advertise its
+ * name and version via pg_get_loaded_modules(). Fall back to the classic
+ * PG_MODULE_MAGIC on older releases.
+ */
+#ifdef PG_MODULE_MAGIC_EXT
+PG_MODULE_MAGIC_EXT(
+					.name = "column_encrypt",
+					.version = "4.0"
+);
+#elif defined(PG_MODULE_MAGIC)
 PG_MODULE_MAGIC;
 #endif							/* END PG_MODULE_MAGIC */
 
@@ -87,7 +106,9 @@ typedef struct key_detail
 
 /* Function declarations */
 void		_PG_init(void);
+#if PG_VERSION_NUM < 170000
 void		_PG_fini(void);
+#endif
 
 bytea	   *pg_col_encrypt(bytea *input_data);
 Datum		pg_col_decrypt(key_detail * entry, bytea *encrypted_data);
@@ -218,12 +239,23 @@ _PG_init(void)
 							 NULL,
 							 NULL);
 
+	/*
+	 * Reserve the "encrypt" GUC prefix (PG 15+) so PostgreSQL warns about any
+	 * unrecognized encrypt.* setting instead of silently accepting it.
+	 */
+#if PG_VERSION_NUM >= 150000
+	MarkGUCPrefixReserved("encrypt");
+#endif
 }
 
 
 /*
  * module unload callback
+ *
+ * As of PG 17, loadable modules are never unloaded, so _PG_fini is never
+ * called. Compile it only for older majors where it could still run.
  */
+#if PG_VERSION_NUM < 170000
 void
 _PG_fini(void)
 {
@@ -233,6 +265,7 @@ _PG_fini(void)
 		emit_log_hook = prev_emit_log_hook;
 	}
 }
+#endif
 
 /* mask cipher key log hook */
 /*
@@ -965,7 +998,7 @@ enc_loaded_key_versions(PG_FUNCTION_ARGS)
 		entry = entry->next;
 	}
 
-	result = construct_array(values, count, INT4OID, sizeof(int32), true, TYPALIGN_INT);
+	result = construct_array_builtin(values, count, INT4OID);
 	pfree(values);
 
 	PG_RETURN_ARRAYTYPE_P(result);

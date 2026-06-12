@@ -34,11 +34,14 @@ jobs:
   build-and-test:
     name: PostgreSQL ${{ matrix.pg_version }}
     runs-on: ubuntu-latest
+    # PG 19 is still beta: packages live in the pgdg-testing suite and may be
+    # republished frequently, so don't let it fail the overall build.
+    continue-on-error: ${{ matrix.pg_version == 19 }}
 
     strategy:
       fail-fast: false
       matrix:
-        pg_version: [14, 15, 16, 17, 18]
+        pg_version: [14, 15, 16, 17, 18, 19]
 
     steps:
       - name: Checkout repository
@@ -50,9 +53,15 @@ jobs:
           sudo apt-get install -y curl ca-certificates
           curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc \
             | sudo gpg --dearmor -o /usr/share/keyrings/postgresql.gpg
+          # Beta/RC majors are published in the "-pgdg-testing" suite; stable
+          # majors live in "-pgdg". Enable testing only for the beta version.
+          SUITE="$(lsb_release -cs)-pgdg main"
+          if [ "${{ matrix.pg_version }}" -ge 19 ]; then
+            SUITE="$(lsb_release -cs)-pgdg-testing main ${SUITE}"
+          fi
           echo "deb [signed-by=/usr/share/keyrings/postgresql.gpg] \
             https://apt.postgresql.org/pub/repos/apt \
-            $(lsb_release -cs)-pgdg main" \
+            ${SUITE}" \
             | sudo tee /etc/apt/sources.list.d/pgdg.list
           sudo apt-get update
           sudo apt-get install -y \
@@ -88,7 +97,7 @@ jobs:
           pg_ctl -D "$PGDATA" stop
 
       - name: Verify 2.0 to 3.0 upgrade path
-        if: matrix.pg_version == 14 || matrix.pg_version == 18
+        if: matrix.pg_version == 14 || matrix.pg_version == 18 || matrix.pg_version == 19
         run: |
           export PGDATA=$(mktemp -d)
           export PGPORT=54322
@@ -139,7 +148,7 @@ jobs:
           pg_ctl -D "$PGDATA" stop
 
       - name: Verify 3.1 to 3.3 upgrade path (deprecation release)
-        if: matrix.pg_version == 14 || matrix.pg_version == 18
+        if: matrix.pg_version == 14 || matrix.pg_version == 18 || matrix.pg_version == 19
         run: |
           export PGDATA=$(mktemp -d)
           export PGPORT=54323
@@ -183,7 +192,7 @@ jobs:
           pg_ctl -D "$PGDATA" stop
 
       - name: Verify 3.3 to 4.0 upgrade path (clean release)
-        if: matrix.pg_version == 14 || matrix.pg_version == 18
+        if: matrix.pg_version == 14 || matrix.pg_version == 18 || matrix.pg_version == 19
         run: |
           export PGDATA=$(mktemp -d)
           export PGPORT=54324
@@ -227,7 +236,7 @@ jobs:
           pg_ctl -D "$PGDATA" stop
 
       - name: Test v4.0 fresh install
-        if: matrix.pg_version == 18
+        if: matrix.pg_version == 18 || matrix.pg_version == 19
         run: |
           export PGDATA=$(mktemp -d)
           export PGPORT=54325
@@ -275,7 +284,7 @@ jobs:
           pg_ctl -D "$PGDATA" stop
 
       - name: Verify upgrade vs fresh install function parity
-        if: matrix.pg_version == 18
+        if: matrix.pg_version == 18 || matrix.pg_version == 19
         run: |
           export PGDATA=$(mktemp -d)
           export PGPORT=54326
