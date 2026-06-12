@@ -201,7 +201,7 @@ After installation, the following GUC parameters are available (see [GUC Paramet
 |---|---|---|
 | `encrypt.enable` | `on` | Enable/disable column encryption (superuser only) |
 | `encrypt.mask_key_log` | `on` | Mask known sensitive key-management calls in PostgreSQL logs (superuser only) |
-| `encrypt.mask_query_literals` | `off` | Mask string literals in PostgreSQL log messages (superuser only) |
+| `encrypt.mask_query_literals` | `on` | Mask string literals in PostgreSQL log messages so plaintext in INSERT/UPDATE statements does not leak to logs; set `off` for full query observability (superuser only) |
 | `encrypt.key_version` | `1` | Key version written into ciphertext header (superuser only) |
 
 ---
@@ -215,6 +215,13 @@ Connect as a user with `column_encrypt_user` role and register your Data Encrypt
 ```sql
 -- Log masking is automatic, no ceremony needed
 SELECT encrypt.register_key('my-secret-data-key', 'my-master-passphrase');
+```
+
+Prefer a generated key over a hand-chosen one — it has full entropy and never
+appears as a literal in your statement logs:
+
+```sql
+SELECT encrypt.register_key(encrypt.generate_key(), 'my-master-passphrase');
 ```
 
 ### Step 2 — Load the key in your session
@@ -288,6 +295,7 @@ All encryption functions are in the `encrypt` schema:
 
 | Function | Returns | Description |
 |---|---|---|
+| `encrypt.generate_key(num_bytes integer DEFAULT 32)` | `text` | Returns a hex-encoded random DEK from a CSPRNG (`gen_random_bytes`). Pass the result to `register_key()` to avoid weak, hand-chosen keys and to keep the key out of statement logs. Minimum 16 bytes. |
 | `encrypt.register_key(dek text, passphrase text, activate boolean DEFAULT true)` | `integer` | Wraps the DEK with the passphrase using AES-256/S2K and stores it. Returns the assigned key_id. |
 | `encrypt.load_key(passphrase text, all_versions boolean DEFAULT false)` | `boolean` | Loads key(s) into session memory. Use `all_versions => true` during rotation. |
 | `encrypt.unload_key()` | `void` | Securely removes all loaded keys from session memory. |
@@ -310,7 +318,7 @@ All parameters require **superuser** (`PGC_SUSET`) to change.
 |---|---|---|---|---|
 | `encrypt.enable` | `bool` | `on` | — | Enables or disables column encryption globally. This is independent from the log masking helper functions. |
 | `encrypt.mask_key_log` | `bool` | `on` | — | When enabled, masks known sensitive key-management function calls, including case-variant and schema-qualified forms, in PostgreSQL log messages as a defense-in-depth control. |
-| `encrypt.mask_query_literals` | `bool` | `off` | — | When enabled, masks string literals in PostgreSQL log messages including single-quoted (`'value'` → `'***'`), empty-tag dollar-quoted (`$$value$$` → `$$***$$`), and tagged dollar-quoted (`$tag$value$tag$` → `$tag$***$tag$`) strings. Useful for environments where query logs must not contain any sensitive data. |
+| `encrypt.mask_query_literals` | `bool` | `on` | — | Masks string literals in PostgreSQL log messages including single-quoted (`'value'` → `'***'`), empty-tag dollar-quoted (`$$value$$` → `$$***$$`), and tagged dollar-quoted (`$tag$value$tag$` → `$tag$***$tag$`) strings. Defaults to `on` so plaintext in INSERT/UPDATE statements against encrypted columns does not leak into query logs; set to `off` if you require full query observability and accept the leakage risk. |
 | `encrypt.key_version` | `int` | `1` | `1–32767` | Key version number written into the 2-byte ciphertext header. Increment this when rotating keys to track which version encrypted each value. |
 
 ---

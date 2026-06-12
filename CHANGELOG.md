@@ -8,6 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `encrypt.generate_key(num_bytes integer DEFAULT 32)` — CSPRNG-backed hex DEK
+  generator (via pgcrypto `gen_random_bytes`) so keys are full-entropy and never
+  typed as a SQL literal. Granted to `column_encrypt_user`, revoked from PUBLIC,
+  in both the fresh install and the 3.3→4.0 upgrade
+- PostgreSQL 19 Beta 1 support (build + CI), with a source-build Docker image for
+  pre-release verification
 - DEK minimum length validation (16 bytes) for cryptographic strength
 - Additional regression tests for NULL handling, equality comparison, and hash consistency
 - Network byte order (big-endian) for key version header to ensure cross-platform compatibility
@@ -17,12 +23,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Documentation for INSERT/UPDATE log masking via `encrypt.mask_query_literals` GUC in README and CLAUDE.md
 
 ### Changed
+- `encrypt.mask_query_literals` now defaults to `on` (was `off`). Plaintext in
+  INSERT/UPDATE statements against encrypted columns is masked in query logs by
+  default; set to `off` for full observability
 - Key version header now uses network byte order (big-endian) instead of native endianness
 
 ### Fixed
 - Missing `encrypt.enable` check in full re-encryption function
 
 ### Security
+- Hardened the `emit_log_hook` masking path: wrapped it in `PG_TRY/PG_CATCH` so a
+  transient masking failure can no longer leave the recursion guard set and
+  permanently disable masking for the session; wiped the orphaned `STATEMENT`
+  query buffer so unmasked secrets do not linger in `MessageContext`
+- Invalidate the cached pgcrypto `encrypt()`/`decrypt()` OIDs on `pg_proc` changes
+  so dropping/recreating pgcrypto mid-session can no longer call a stale OID
+- `encrypt.mask_query_literals` defaults to `on` (see Changed) to keep plaintext
+  out of query logs by default
 - Fixed log masking for v4.0 API functions: `encrypt.register_key()` and `encrypt.blind_index()` 
   were not being masked in PostgreSQL logs (STATEMENT, CONTEXT). DEK, passphrase, and HMAC key
   arguments could leak into server logs on validation errors. The emit_log_hook regex now

@@ -358,6 +358,47 @@ COMMENT ON FUNCTION register_key(TEXT, TEXT, BOOLEAN) IS
     'Registers a new encryption key. Returns the assigned key ID.';
 
 /*
+ * generate_key - Generate a cryptographically strong DEK
+ *
+ * Returns a hex-encoded random key suitable for passing to register_key().
+ * Generating the key inside the database (rather than typing a literal into a
+ * SQL statement) keeps it out of statement logs and guarantees full entropy
+ * from a CSPRNG instead of a hand-chosen, possibly weak ASCII string.
+ */
+CREATE FUNCTION generate_key(num_bytes INTEGER DEFAULT 32) RETURNS TEXT
+    LANGUAGE plpgsql VOLATILE SECURITY DEFINER
+    SET search_path TO pg_catalog
+AS $$
+DECLARE
+    v_pgcrypto_schema TEXT;
+    v_key TEXT;
+BEGIN
+    IF num_bytes < 16 THEN
+        RAISE EXCEPTION 'key length must be at least 16 bytes'
+            USING ERRCODE = 'invalid_parameter_value',
+            HINT = 'Use 32 bytes for AES-256 security';
+    END IF;
+
+    -- Look up pgcrypto schema dynamically to avoid hardcoding
+    v_pgcrypto_schema := @extschema@._pgcrypto_schema();
+    IF v_pgcrypto_schema IS NULL THEN
+        RAISE EXCEPTION 'pgcrypto extension is not installed'
+            USING ERRCODE = 'feature_not_supported';
+    END IF;
+
+    -- Dynamic SQL to call pgcrypto in its actual schema (prevents search_path hijacking)
+    EXECUTE format('SELECT pg_catalog.encode(%I.gen_random_bytes($1), ''hex'')', v_pgcrypto_schema)
+       INTO v_key
+      USING num_bytes;
+
+    RETURN v_key;
+END;
+$$;
+
+COMMENT ON FUNCTION generate_key(INTEGER) IS
+    'Generates a hex-encoded random DEK (default 32 bytes) for register_key().';
+
+/*
  * load_key - Load key(s) into session memory
  */
 CREATE FUNCTION load_key(
@@ -868,6 +909,7 @@ COMMENT ON ROLE column_encrypt_user IS
 -- Grant schema and function access
 GRANT USAGE ON SCHEMA @extschema@ TO column_encrypt_user;
 GRANT EXECUTE ON FUNCTION register_key(TEXT, TEXT, BOOLEAN) TO column_encrypt_user;
+GRANT EXECUTE ON FUNCTION generate_key(INTEGER) TO column_encrypt_user;
 GRANT EXECUTE ON FUNCTION load_key(TEXT, BOOLEAN) TO column_encrypt_user;
 GRANT EXECUTE ON FUNCTION unload_key() TO column_encrypt_user;
 GRANT EXECUTE ON FUNCTION activate_key(INTEGER) TO column_encrypt_user;
@@ -882,6 +924,7 @@ GRANT EXECUTE ON FUNCTION loaded_cipher_key_versions() TO column_encrypt_user;
 
 -- Revoke PUBLIC access to encrypt schema functions
 REVOKE EXECUTE ON FUNCTION register_key(TEXT, TEXT, BOOLEAN) FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION generate_key(INTEGER) FROM PUBLIC;
 REVOKE EXECUTE ON FUNCTION load_key(TEXT, BOOLEAN) FROM PUBLIC;
 REVOKE EXECUTE ON FUNCTION unload_key() FROM PUBLIC;
 REVOKE EXECUTE ON FUNCTION activate_key(INTEGER) FROM PUBLIC;

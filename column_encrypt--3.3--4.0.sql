@@ -265,6 +265,42 @@ BEGIN
 END;
 $$;
 
+-- generate_key: CSPRNG DEK generator (see fresh-install script for rationale)
+CREATE OR REPLACE FUNCTION generate_key(num_bytes INTEGER DEFAULT 32) RETURNS TEXT
+    LANGUAGE plpgsql VOLATILE SECURITY DEFINER
+    SET search_path TO pg_catalog
+AS $$
+DECLARE
+    v_pgcrypto_schema TEXT;
+    v_key TEXT;
+BEGIN
+    IF num_bytes < 16 THEN
+        RAISE EXCEPTION 'key length must be at least 16 bytes'
+            USING ERRCODE = 'invalid_parameter_value',
+            HINT = 'Use 32 bytes for AES-256 security';
+    END IF;
+
+    -- Look up pgcrypto schema dynamically to avoid hardcoding
+    v_pgcrypto_schema := @extschema@._pgcrypto_schema();
+    IF v_pgcrypto_schema IS NULL THEN
+        RAISE EXCEPTION 'pgcrypto extension is not installed'
+            USING ERRCODE = 'feature_not_supported';
+    END IF;
+
+    -- Dynamic SQL to call pgcrypto in its actual schema (prevents search_path hijacking)
+    EXECUTE format('SELECT pg_catalog.encode(%I.gen_random_bytes($1), ''hex'')', v_pgcrypto_schema)
+       INTO v_key
+      USING num_bytes;
+
+    RETURN v_key;
+END;
+$$;
+
+-- generate_key is new in v4.0, so it has no inherited grants to preserve:
+-- set least-privilege access explicitly to match the fresh-install script.
+REVOKE EXECUTE ON FUNCTION generate_key(INTEGER) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION generate_key(INTEGER) TO column_encrypt_user;
+
 CREATE OR REPLACE FUNCTION load_key(
     passphrase TEXT,
     all_versions BOOLEAN DEFAULT false
@@ -716,6 +752,9 @@ COMMENT ON TABLE cipher_key_table IS
 -- Remove deprecation comments since functions are gone
 COMMENT ON FUNCTION register_key(TEXT, TEXT, BOOLEAN) IS
     'Registers a new encryption key. Returns the assigned key ID.';
+
+COMMENT ON FUNCTION generate_key(INTEGER) IS
+    'Generates a hex-encoded random DEK (default 32 bytes) for register_key().';
 
 COMMENT ON FUNCTION load_key(TEXT, BOOLEAN) IS
     'Loads encryption key(s) into session memory. Use all_versions=true for rotation.';

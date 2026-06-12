@@ -178,8 +178,14 @@ static bool encrypt_enable = true;
 /* whether mask mask_query_log query log or not */
 static bool mask_key_log = true;
 
-/* whether to mask string literals (single-quoted and dollar-quoted) in query logs */
-static bool mask_query_literals = false;
+/*
+ * whether to mask string literals (single-quoted and dollar-quoted) in query
+ * logs. Defaults to on: this extension exists to keep plaintext out of the
+ * database, and INSERT/UPDATE statements against encrypted columns would
+ * otherwise leak that plaintext into the server log. Operators who prefer full
+ * log observability can set encrypt.mask_query_literals = off.
+ */
+static bool mask_query_literals = true;
 
 /* backup of log_min_error_statement value*/
 int			backup_log_min_error_statement = -1;
@@ -255,7 +261,7 @@ _PG_init(void)
 							 "Mask string literals (single-quoted and dollar-quoted) in query logs to prevent data leakage.",
 							 NULL,
 							 &mask_query_literals,
-							 false,
+							 true,
 							 PGC_SUSET,
 							 0,
 							 NULL,

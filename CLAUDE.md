@@ -120,8 +120,12 @@ STATEMENT: INSERT INTO patients (ssn) VALUES ('***');
 ```
 
 **Trade-offs**:
-- `encrypt.mask_query_literals = on`: Masks ALL string literals (reduced observability)
-- `encrypt.mask_query_literals = off` (default): Full observability but sensitive data may leak
+- `encrypt.mask_query_literals = on` (default): Masks ALL string literals (reduced observability)
+- `encrypt.mask_query_literals = off`: Full observability but sensitive data may leak
+
+**Default is `on`**: the extension exists to keep plaintext out of the database,
+so it defaults to keeping plaintext out of the logs as well. Operators who need
+full query observability (and accept the leakage risk) can set it to `off`.
 
 **Best practices for production**:
 1. Enable `encrypt.mask_query_literals = on` in `postgresql.conf` for databases with encrypted columns
@@ -367,6 +371,7 @@ When modifying SQL functions:
 
 ```sql
 -- Key management
+encrypt.generate_key([num_bytes])                  -- CSPRNG hex DEK (default 32 bytes)
 encrypt.register_key(dek, passphrase, [activate])  -- Returns key_id
 encrypt.load_key(passphrase, [all_versions])       -- Load into session
 encrypt.unload_key()                               -- Clear from session

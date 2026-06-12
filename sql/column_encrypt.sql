@@ -39,6 +39,7 @@ GRANT CREATE ON SCHEMA public TO regress_user;
 
 -- Verify privilege grants
 SELECT has_function_privilege('regress_user', 'encrypt.register_key(text,text,boolean)', 'EXECUTE');
+SELECT has_function_privilege('regress_user', 'encrypt.generate_key(integer)', 'EXECUTE');
 SELECT has_function_privilege('regress_user', 'encrypt.load_key(text,boolean)', 'EXECUTE');
 SELECT has_function_privilege('regress_user', 'encrypt.unload_key()', 'EXECUTE');
 SELECT has_function_privilege('regress_user', 'encrypt.keys()', 'EXECUTE');
@@ -577,6 +578,36 @@ SELECT loaded_cipher_key_versions();
 
 -- Status should show no key loaded
 SELECT key_loaded FROM encrypt.status();
+
+-- =============================================================================
+-- KEY GENERATION (generate_key)
+-- =============================================================================
+
+SET ROLE regress_user;
+
+-- Default is 32 bytes -> 64 hex characters
+SELECT length(encrypt.generate_key()) AS keylen_default;
+
+-- Explicit size -> 2 hex characters per byte
+SELECT length(encrypt.generate_key(16)) AS keylen_16;
+
+-- Output is lowercase hex
+SELECT encrypt.generate_key() ~ '^[0-9a-f]+$' AS is_hex;
+
+-- Two calls produce different keys (CSPRNG, not constant)
+SELECT encrypt.generate_key() <> encrypt.generate_key() AS keys_differ;
+
+-- Requests below the 16-byte minimum are rejected
+DO $$
+BEGIN
+    PERFORM encrypt.generate_key(8);
+    RAISE EXCEPTION 'generate_key unexpectedly succeeded with < 16 bytes';
+EXCEPTION WHEN invalid_parameter_value THEN
+    RAISE NOTICE 'generate_key rejected key shorter than 16 bytes';
+END;
+$$;
+
+RESET ROLE;
 
 -- =============================================================================
 -- CLEANUP
