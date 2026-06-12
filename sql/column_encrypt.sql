@@ -287,13 +287,25 @@ INSERT INTO test_verify_enc(secret) VALUES ('verify-test-1'), ('verify-test-2');
 SELECT status, total_rows, sampled_rows, decrypted_ok
   FROM encrypt.verify('public', 'test_verify_enc', 'secret');
 
--- Test with invalid column
-SELECT status, message
-  FROM encrypt.verify('public', 'test_verify_enc', 'nonexistent');
+-- Test with invalid column (structural error -> raises, consistent with rotate)
+DO $$
+BEGIN
+    PERFORM * FROM encrypt.verify('public', 'test_verify_enc', 'nonexistent');
+    RAISE EXCEPTION 'encrypt.verify unexpectedly succeeded for missing column';
+EXCEPTION WHEN undefined_column THEN
+    RAISE NOTICE 'encrypt.verify raised undefined_column for missing column';
+END;
+$$;
 
--- Test with non-encrypted column
-SELECT status, message
-  FROM encrypt.verify('public', 'test_verify_enc', 'id');
+-- Test with non-encrypted column (structural error -> raises)
+DO $$
+BEGIN
+    PERFORM * FROM encrypt.verify('public', 'test_verify_enc', 'id');
+    RAISE EXCEPTION 'encrypt.verify unexpectedly succeeded for non-encrypted column';
+EXCEPTION WHEN wrong_object_type THEN
+    RAISE NOTICE 'encrypt.verify raised wrong_object_type for non-encrypted column';
+END;
+$$;
 
 DROP TABLE test_verify_enc;
 

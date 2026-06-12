@@ -608,12 +608,14 @@ BEGIN
      WHERE n.nspname = schema_name AND c.relname = table_name
        AND a.attname = column_name AND a.attnum > 0 AND NOT a.attisdropped;
 
+    -- Structural / precondition failures raise (consistent with rotate()).
+    -- Result rows are reserved for actual verification outcomes below.
     IF v_col_type IS NULL THEN
-        status := 'error'; message := 'column not found'; RETURN NEXT; RETURN;
+        RAISE EXCEPTION 'column not found' USING ERRCODE = 'undefined_column';
     END IF;
 
     IF v_col_type NOT IN ('encrypted_text', 'encrypted_bytea') THEN
-        status := 'error'; message := 'not an encrypted column'; RETURN NEXT; RETURN;
+        RAISE EXCEPTION 'not an encrypted column' USING ERRCODE = 'wrong_object_type';
     END IF;
 
     -- Verify effective role has SELECT privilege (honors SET ROLE, prevents escalation)
@@ -622,7 +624,8 @@ BEGIN
         pg_catalog.format('%I.%I', schema_name, table_name),
         'SELECT'
     ) THEN
-        status := 'error'; message := 'permission denied for table'; RETURN NEXT; RETURN;
+        RAISE EXCEPTION 'permission denied for table %.%', schema_name, table_name
+            USING ERRCODE = 'insufficient_privilege';
     END IF;
 
     IF NOT pg_catalog.has_column_privilege(
@@ -631,7 +634,8 @@ BEGIN
         column_name,
         'SELECT'
     ) THEN
-        status := 'error'; message := 'permission denied for column'; RETURN NEXT; RETURN;
+        RAISE EXCEPTION 'permission denied for column %', column_name
+            USING ERRCODE = 'insufficient_privilege';
     END IF;
 
     EXECUTE format('SELECT count(*) FROM %I.%I WHERE %I IS NOT NULL',

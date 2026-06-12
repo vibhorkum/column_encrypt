@@ -5,15 +5,18 @@
 -- This is the clean, simplified API for transparent column-level encryption.
 --
 -- Usage:
---   1. CREATE EXTENSION column_encrypt;
---   2. SET search_path TO public, encrypt;  -- or ALTER DATABASE ... SET
---   3. SELECT encrypt.register_key('your-32-byte-key', 'passphrase');
---   4. SELECT encrypt.load_key('passphrase');
---   5. CREATE TABLE t (data encrypted_text);
---   6. INSERT/SELECT works transparently
+--   1. CREATE SCHEMA encrypt;  -- REQUIRED FIRST: the extension is fixed to the
+--                              -- "encrypt" schema (relocatable = false) and
+--                              -- PostgreSQL does NOT auto-create it.
+--   2. CREATE EXTENSION column_encrypt;
+--   3. SET search_path TO public, encrypt;  -- or ALTER DATABASE ... SET
+--   4. SELECT encrypt.register_key(encrypt.generate_key(), 'passphrase');
+--   5. SELECT encrypt.load_key('passphrase');
+--   6. CREATE TABLE t (data encrypted_text);
+--   7. INSERT/SELECT works transparently
 --
 -- Key rotation:
---   1. SELECT encrypt.register_key('new-key', 'passphrase');
+--   1. SELECT encrypt.register_key(encrypt.generate_key(), 'passphrase');
 --   2. SELECT encrypt.load_key('passphrase', all_versions => true);
 --   3. SELECT encrypt.activate_key(2);
 --   4. SELECT encrypt.rotate('public', 'tablename', 'column');
@@ -742,12 +745,14 @@ BEGIN
      WHERE n.nspname = schema_name AND c.relname = table_name
        AND a.attname = column_name AND a.attnum > 0 AND NOT a.attisdropped;
 
+    -- Structural / precondition failures raise (consistent with rotate()).
+    -- Result rows are reserved for actual verification outcomes below.
     IF v_col_type IS NULL THEN
-        status := 'error'; message := 'column not found'; RETURN NEXT; RETURN;
+        RAISE EXCEPTION 'column not found' USING ERRCODE = 'undefined_column';
     END IF;
 
     IF v_col_type NOT IN ('encrypted_text', 'encrypted_bytea') THEN
-        status := 'error'; message := 'not an encrypted column'; RETURN NEXT; RETURN;
+        RAISE EXCEPTION 'not an encrypted column' USING ERRCODE = 'wrong_object_type';
     END IF;
 
     -- Verify effective role has SELECT privilege (honors SET ROLE, prevents escalation)
@@ -756,7 +761,8 @@ BEGIN
         pg_catalog.format('%I.%I', schema_name, table_name),
         'SELECT'
     ) THEN
-        status := 'error'; message := 'permission denied for table'; RETURN NEXT; RETURN;
+        RAISE EXCEPTION 'permission denied for table %.%', schema_name, table_name
+            USING ERRCODE = 'insufficient_privilege';
     END IF;
 
     IF NOT pg_catalog.has_column_privilege(
@@ -765,7 +771,8 @@ BEGIN
         column_name,
         'SELECT'
     ) THEN
-        status := 'error'; message := 'permission denied for column'; RETURN NEXT; RETURN;
+        RAISE EXCEPTION 'permission denied for column %', column_name
+            USING ERRCODE = 'insufficient_privilege';
     END IF;
 
     EXECUTE format('SELECT count(*) FROM %I.%I WHERE %I IS NOT NULL',

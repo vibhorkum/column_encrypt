@@ -465,22 +465,26 @@ SELECT status, total_rows, sampled_rows, decrypted_ok
  ok     |          2 |            2 |            2
 (1 row)
 
--- Test with invalid column
-SELECT status, message
-  FROM encrypt.verify('public', 'test_verify_enc', 'nonexistent');
- status |     message      
---------+------------------
- error  | column not found
-(1 row)
-
--- Test with non-encrypted column
-SELECT status, message
-  FROM encrypt.verify('public', 'test_verify_enc', 'id');
- status |         message         
---------+-------------------------
- error  | not an encrypted column
-(1 row)
-
+-- Test with invalid column (structural error -> raises, consistent with rotate)
+DO $$
+BEGIN
+    PERFORM * FROM encrypt.verify('public', 'test_verify_enc', 'nonexistent');
+    RAISE EXCEPTION 'encrypt.verify unexpectedly succeeded for missing column';
+EXCEPTION WHEN undefined_column THEN
+    RAISE NOTICE 'encrypt.verify raised undefined_column for missing column';
+END;
+$$;
+NOTICE:  encrypt.verify raised undefined_column for missing column
+-- Test with non-encrypted column (structural error -> raises)
+DO $$
+BEGIN
+    PERFORM * FROM encrypt.verify('public', 'test_verify_enc', 'id');
+    RAISE EXCEPTION 'encrypt.verify unexpectedly succeeded for non-encrypted column';
+EXCEPTION WHEN wrong_object_type THEN
+    RAISE NOTICE 'encrypt.verify raised wrong_object_type for non-encrypted column';
+END;
+$$;
+NOTICE:  encrypt.verify raised wrong_object_type for non-encrypted column
 DROP TABLE test_verify_enc;
 RESET ROLE;
 -- =============================================================================

@@ -302,7 +302,7 @@ All encryption functions are in the `encrypt` schema:
 | `encrypt.activate_key(key_id integer)` | `boolean` | Sets a key as active for new encryptions (retires previous active key). |
 | `encrypt.revoke_key(key_id integer)` | `boolean` | Prevents a key from being loaded. |
 | `encrypt.rotate(schema text, table text, column text, batch_size integer DEFAULT 10000)` | `bigint` | Re-encrypts entire column with the active key. `batch_size` controls internal UPDATE chunk size. Returns total rows processed. |
-| `encrypt.verify(schema text, table text, column text, sample_size integer DEFAULT 100)` | `setof record` | Verifies encryption integrity by sampling rows. |
+| `encrypt.verify(schema text, table text, column text, sample_size integer DEFAULT 100)` | `setof record` | Verifies encryption integrity by sampling rows. Returns a result row describing the outcome (`ok`, or `error` with a count of rows that failed to decrypt). Structural/precondition problems (missing column, non-encrypted column, insufficient privilege) raise an exception, consistent with `rotate()`. |
 | `encrypt.keys()` | `setof record` | Lists all registered keys with state and metadata. |
 | `encrypt.status()` | `record` | Returns quick status: key_loaded, active_key_version, encrypted_column_count. |
 | `encrypt.blind_index(value text, hmac_key text)` | `text` | Returns a SHA-256 HMAC blind index for searchable lookups. |
@@ -454,11 +454,13 @@ The v4.0 API uses standard PostgreSQL error messages with SQLSTATE codes:
 | `22023` | `invalid_parameter_value` | encryption key cannot be null or empty | DEK is NULL or empty |
 | `22023` | `invalid_parameter_value` | encryption key must be at least 16 bytes | DEK is too short (use 32 bytes for AES-256) |
 | `22023` | `invalid_parameter_value` | passphrase cannot be null or empty | Passphrase is NULL or empty |
+| `22023` | `invalid_parameter_value` | key length must be at least 16 bytes | `generate_key()` called with fewer than 16 bytes |
 | `28P01` | `invalid_password` | incorrect passphrase | Master passphrase failed to decrypt wrapped key |
 | `28P01` | `invalid_password` | failed to decrypt key version N | Passphrase incorrect for specific key version |
 | `42602` | `invalid_name` | invalid identifier | Schema/table/column name contains invalid characters |
 | `42703` | `undefined_column` | column not found | Target column does not exist |
 | `42809` | `wrong_object_type` | not an encrypted column | Target is not `encrypted_text` or `encrypted_bytea` |
+| `42501` | `insufficient_privilege` | permission denied for table/column | Caller lacks UPDATE (`rotate`) or SELECT (`verify`) on the target; raised by both functions |
 | `0A000` | `feature_not_supported` | encryption must be enabled | Operation attempted with `encrypt.enable = off` |
 | `22000` | `data_exception` | cannot activate expired key | Key's `expires_at` is in the past |
 | `54000` | `program_limit_exceeded` | maximum key version (32767) exceeded | Key version exceeds ciphertext header limit |

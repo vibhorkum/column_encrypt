@@ -23,6 +23,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Documentation for INSERT/UPDATE log masking via `encrypt.mask_query_literals` GUC in README and CLAUDE.md
 
 ### Changed
+- `encrypt.verify()` now raises on structural/precondition problems (missing
+  column `undefined_column`, non-encrypted column `wrong_object_type`,
+  insufficient privilege `insufficient_privilege`) instead of returning a
+  `status = 'error'` row, making it consistent with `encrypt.rotate()`. Result
+  rows are now reserved for actual verification outcomes (`ok`, or `error` with
+  a count of rows that failed to decrypt)
+- Install instructions now state the required `CREATE SCHEMA encrypt;` step
+  before `CREATE EXTENSION` (the extension is fixed to the `encrypt` schema and
+  PostgreSQL does not auto-create it)
 - `encrypt.mask_query_literals` now defaults to `on` (was `off`). Plaintext in
   INSERT/UPDATE statements against encrypted columns is masked in query logs by
   default; set to `off` for full observability
