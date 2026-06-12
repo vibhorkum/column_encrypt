@@ -15,6 +15,8 @@
 #include "utils/memutils.h"
 #include "catalog/pg_collation.h"
 #include "utils/array.h"
+#include "utils/inval.h"
+#include "utils/syscache.h"
 
 /*
  * VARDATA_ANY/SET_VARSIZE and friends were split into varatt.h in PG 16.
@@ -64,35 +66,53 @@ secure_memset(void *ptr, int c, size_t len)
 }
 
 /*
+ * Cached OIDs of pgcrypto's encrypt() / decrypt(). File scope (not
+ * function-local statics) so the syscache invalidation callback below can
+ * reset them when pg_proc changes -- otherwise dropping and recreating
+ * pgcrypto mid-session would leave us calling a stale OID.
+ */
+static Oid	pgcrypto_encrypt_fn_oid = InvalidOid;
+static Oid	pgcrypto_decrypt_fn_oid = InvalidOid;
+
+/*
+ * Invalidate the cached pgcrypto OIDs on any pg_proc change. Cheap (just two
+ * stores) and rare relative to encrypt/decrypt traffic, so we re-resolve lazily
+ * on the next use instead of trusting an OID that may now point elsewhere.
+ */
+static void
+pgcrypto_oid_cache_reset(Datum arg, int cacheid, uint32 hashvalue)
+{
+	pgcrypto_encrypt_fn_oid = InvalidOid;
+	pgcrypto_decrypt_fn_oid = InvalidOid;
+}
+
+/*
  * pgcrypto_encrypt_oid / pgcrypto_decrypt_oid
  *
- * Look up pgcrypto's pg_encrypt / pg_decrypt by their full signature at
- * runtime (first call per session) instead of at link time.  This avoids
- * an undefined-symbol error when column_encrypt.so is loaded via
- * shared_preload_libraries before any pgcrypto symbols are available.
+ * Look up pgcrypto's encrypt() / decrypt() by their full signature at runtime
+ * instead of at link time. This avoids an undefined-symbol error when
+ * column_encrypt.so is loaded via shared_preload_libraries before any pgcrypto
+ * symbols are available. The result is cached and invalidated via
+ * pgcrypto_oid_cache_reset().
  */
 static Oid
 pgcrypto_encrypt_oid(void)
 {
-	static Oid	oid = InvalidOid;
-
-	if (!OidIsValid(oid))
-		oid = DatumGetObjectId(
-							   DirectFunctionCall1(regprocedurein,
-												   CStringGetDatum("encrypt(bytea,bytea,text)")));
-	return oid;
+	if (!OidIsValid(pgcrypto_encrypt_fn_oid))
+		pgcrypto_encrypt_fn_oid = DatumGetObjectId(
+												   DirectFunctionCall1(regprocedurein,
+																	   CStringGetDatum("encrypt(bytea,bytea,text)")));
+	return pgcrypto_encrypt_fn_oid;
 }
 
 static Oid
 pgcrypto_decrypt_oid(void)
 {
-	static Oid	oid = InvalidOid;
-
-	if (!OidIsValid(oid))
-		oid = DatumGetObjectId(
-							   DirectFunctionCall1(regprocedurein,
-												   CStringGetDatum("decrypt(bytea,bytea,text)")));
-	return oid;
+	if (!OidIsValid(pgcrypto_decrypt_fn_oid))
+		pgcrypto_decrypt_fn_oid = DatumGetObjectId(
+												   DirectFunctionCall1(regprocedurein,
+																	   CStringGetDatum("decrypt(bytea,bytea,text)")));
+	return pgcrypto_decrypt_fn_oid;
 }
 
 typedef struct key_detail
@@ -192,6 +212,9 @@ _PG_init(void)
 	/* load hook module */
 	prev_emit_log_hook = emit_log_hook;
 	emit_log_hook = suppress_keylog_hook;
+
+	/* drop the cached pgcrypto OIDs whenever pg_proc changes */
+	CacheRegisterSyscacheCallback(PROCOID, pgcrypto_oid_cache_reset, (Datum) 0);
 
 	DefineCustomBoolVariable("encrypt.mask_key_log",
 							 "mask known sensitive key-management function calls in log messages",
@@ -387,9 +410,21 @@ suppress_keylog_hook(ErrorData *edata)
 
 		/* protect from recursive call */
 		being_hook = true;
+
+		/*
+		 * Masking calls into the regex engine, which can throw (e.g. on OOM).
+		 * Unguarded, such a throw would leave being_hook == true for the rest
+		 * of the session -- silently disabling all further masking -- and leak
+		 * the regex/mask/flag Datums. Guard the whole body so we always reset
+		 * being_hook and free those Datums before propagating the error.
+		 */
+		PG_TRY();
+		{
 		/* mask STATEMENT error messages */
 		if (debug_query_string)
 		{
+			char	   *orig_query = (char *) debug_query_string;
+
 			replaceMsg_tmp = CStringGetTextDatum(debug_query_string);
 
 			/* First, mask key management function calls if enabled */
@@ -416,6 +451,15 @@ suppress_keylog_hook(ErrorData *edata)
 			old_mem_context = MemoryContextSwitchTo(MessageContext);
 			debug_query_string = TextDatumGetCString(replaceMsg_tmp);
 			MemoryContextSwitchTo(old_mem_context);
+
+			/*
+			 * The original query buffer is now orphaned but still holds the
+			 * unmasked secret. Wipe it (do not free -- it is not ours to free)
+			 * so the secret does not linger until MessageContext is reset.
+			 * This keeps STATEMENT consistent with the message/detail/context
+			 * branches, which already secure_memset before reassigning.
+			 */
+			secure_memset(orig_query, 0, strlen(orig_query) + 1);
 			if (replaceMsg_tmp)
 			{
 				pfree(DatumGetPointer(replaceMsg_tmp));
@@ -579,6 +623,25 @@ suppress_keylog_hook(ErrorData *edata)
 				pfree(DatumGetPointer(replaceMsg_tmp));
 			}
 		}
+		}
+		PG_CATCH();
+		{
+			/*
+			 * Fail closed: reset the recursion guard and release the regex
+			 * Datums so a transient masking failure cannot permanently disable
+			 * masking or leak memory, then re-propagate the original error.
+			 */
+			being_hook = false;
+			if (regex)
+				pfree(DatumGetPointer(regex));
+			if (mask)
+				pfree(DatumGetPointer(mask));
+			if (flag)
+				pfree(DatumGetPointer(flag));
+			PG_RE_THROW();
+		}
+		PG_END_TRY();
+
 		if (regex)
 			pfree(DatumGetPointer(regex));
 		if (mask)
