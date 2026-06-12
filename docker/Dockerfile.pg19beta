@@ -1,0 +1,39 @@
+# Builds PostgreSQL 19 Beta 1 from source so the extension can be verified
+# against the beta before apt.postgresql.org publishes postgresql-19 packages.
+# Used only for local PG 19 runtime verification, not the normal CI matrix.
+FROM ubuntu:24.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+ARG PG_TARBALL=https://ftp.postgresql.org/pub/source/v19beta1/postgresql-19beta1.tar.bz2
+ENV PGSRC=/usr/local/pgsql
+
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends \
+      ca-certificates curl bzip2 make gcc libc6-dev \
+      bison flex libreadline-dev zlib1g-dev libicu-dev pkg-config \
+      libssl-dev perl && \
+    apt-get clean && rm -rf /var/lib/apt/lists/*
+
+# Build and install the core server.
+RUN curl -fsSL "${PG_TARBALL}" -o /tmp/pg.tar.bz2 && \
+    mkdir -p /tmp/pgbuild && \
+    tar -xjf /tmp/pg.tar.bz2 -C /tmp/pgbuild --strip-components=1 && \
+    cd /tmp/pgbuild && \
+    ./configure --prefix="${PGSRC}" --with-openssl --with-icu && \
+    make -j"$(nproc)" && make install && \
+    # Build and install the pgcrypto contrib module (required by the extension).
+    make -C contrib/pgcrypto -j"$(nproc)" && make -C contrib/pgcrypto install && \
+    rm -rf /tmp/pgbuild /tmp/pg.tar.bz2
+
+# Run as a non-root user; the server refuses to start as root. Hand the
+# install tree to that user so the extension can `make install` into it.
+RUN useradd -m pg && mkdir -p /work && chown pg:pg /work && \
+    chown -R pg:pg "${PGSRC}"
+ENV PATH="${PGSRC}/bin:${PATH}"
+WORKDIR /work
+
+COPY docker/run-pg19beta.sh /usr/local/bin/run-pg19beta.sh
+RUN chmod +x /usr/local/bin/run-pg19beta.sh
+
+USER pg
+CMD ["/usr/local/bin/run-pg19beta.sh"]

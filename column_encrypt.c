@@ -1211,7 +1211,7 @@ enc_rm_prv_key(PG_FUNCTION_ARGS)
  * return true, if encryption key is set
  */
 bool
-is_key_loaded()
+is_key_loaded(void)
 {
 	return loaded_keys != NULL;
 }
