@@ -187,12 +187,6 @@ static bool mask_key_log = true;
  */
 static bool mask_query_literals = true;
 
-/* backup of log_min_error_statement value*/
-int			backup_log_min_error_statement = -1;
-
-/* backup of log_min_duration_statemet value */
-int			backup_log_min_duration_statement = -1;
-
 /* current encryption key */
 static key_detail *loaded_keys = NULL;
 
@@ -372,291 +366,179 @@ mask_string_literals(Datum input_text)
 	return result;
 }
 
+/*
+ * mask_one - apply the configured masking to a single log field.
+ *
+ * Returns a freshly palloc'd C string (in the current memory context) with
+ * sensitive key-management calls and, when enabled, string literals masked.
+ * regex/mask/flag are the precompiled key-call masking Datums and are used
+ * only when mask_key_log is on (they may be 0 otherwise). When mask_params is
+ * true the logged "parameters: ..." tail (extended-protocol bind values) is
+ * masked as well; that is only meaningful for edata->detail.
+ */
+static char *
+mask_one(const char *src, Datum regex, Datum mask, Datum flag, bool mask_params)
+{
+	Datum		cur = CStringGetTextDatum(src);
+	Datum		next;
+	char	   *result;
+
+	if (mask_key_log)
+	{
+		next = DirectFunctionCall4Coll(textregexreplace, C_COLLATION_OID,
+									   cur, regex, mask, flag);
+		pfree(DatumGetPointer(cur));
+		cur = next;
+
+		if (mask_params)
+		{
+			Datum		regex_param = CStringGetTextDatum("parameters: .+");
+
+			next = DirectFunctionCall4Coll(textregexreplace, C_COLLATION_OID,
+										   cur, regex_param, mask, flag);
+			pfree(DatumGetPointer(cur));
+			pfree(DatumGetPointer(regex_param));
+			cur = next;
+		}
+	}
+
+	if (mask_query_literals)
+	{
+		next = mask_string_literals(cur);
+		pfree(DatumGetPointer(cur));
+		cur = next;
+	}
+
+	result = TextDatumGetCString(cur);
+	pfree(DatumGetPointer(cur));
+	return result;
+}
+
 static void
 suppress_keylog_hook(ErrorData *edata)
 {
-	/*
-	 * These temporary variables below are allocated in ErrorContext.
-	 * PostgreSQL do not reset ErrorContext when elevel is not in ERROR,
-	 * FATAL, PANIC. So we must pfree in this case.
-	 */
-	Datum		convertedMsg,
-				replaceMsg_tmp,
-				regex = 0,
-				regex_param,
+	Datum		regex = 0,
 				mask = 0,
 				flag = 0;
-	MemoryContext old_mem_context;
 
 	/* Let earlier hooks mutate ErrorData first so our masking is the last step. */
 	if (prev_emit_log_hook)
-	{
 		prev_emit_log_hook(edata);
+
+	if (!((mask_key_log || mask_query_literals) && !being_hook))
+		return;
+
+	/* Precompile the key-call masking Datums only when that masking is on */
+	if (mask_key_log)
+	{
+		/*
+		 * Mask sensitive key-management function calls in log messages, both
+		 * legacy (register_cipher_key, load_key_by_version, enc_store_key,
+		 * enc_store_prv_key) and current v4+ API (register_key, load_key,
+		 * blind_index). An optional schema prefix is matched too.
+		 */
+		regex = CStringGetTextDatum("((\"?[A-Za-z_][A-Za-z0-9_]*\"?[[:space:]]*\\.[[:space:]]*)*\"?(register_cipher_key|register_key|load_key_by_version|load_key|enc_store_key|enc_store_prv_key|blind_index)\"?[[:space:]]*\\([^\\)]*\\))");
+		mask = CStringGetTextDatum("column_encrypt_sensitive_call(*****)");
+		flag = CStringGetTextDatum("gi");
 	}
 
-	if ((mask_key_log || mask_query_literals) && !(being_hook))
+	/* protect from recursive call */
+	being_hook = true;
+
+	/*
+	 * Masking calls into the regex engine, which can throw (e.g. on OOM).
+	 * Unguarded, such a throw would leave being_hook == true for the rest of
+	 * the session -- silently disabling all further masking -- and leak the
+	 * regex/mask/flag Datums. Guard the body so we always reset being_hook and
+	 * free those Datums before propagating the error.
+	 */
+	PG_TRY();
 	{
-		/* Only allocate regex/mask/flag when mask_key_log is enabled */
-		if (mask_key_log)
-		{
-			/*
-			 * Mask sensitive key-management function calls in log messages.
-			 * This includes both legacy (v2/v3) and current (v4+) API functions:
-			 * - register_cipher_key: legacy key registration
-			 * - register_key: v4+ key registration (takes DEK + passphrase)
-			 * - load_key_by_version: legacy versioned key loading
-			 * - load_key: key loading (takes passphrase)
-			 * - enc_store_key, enc_store_prv_key: internal C functions
-			 * - blind_index: HMAC-based blind index (takes HMAC secret key)
-			 */
-			regex = CStringGetTextDatum("((\"?[A-Za-z_][A-Za-z0-9_]*\"?[[:space:]]*\\.[[:space:]]*)*\"?(register_cipher_key|register_key|load_key_by_version|load_key|enc_store_key|enc_store_prv_key|blind_index)\"?[[:space:]]*\\([^\\)]*\\))");
-			mask = CStringGetTextDatum("column_encrypt_sensitive_call(*****)");
-			flag = CStringGetTextDatum("gi");
-		}
-
-		/* protect from recursive call */
-		being_hook = true;
-
 		/*
-		 * Masking calls into the regex engine, which can throw (e.g. on OOM).
-		 * Unguarded, such a throw would leave being_hook == true for the rest
-		 * of the session -- silently disabling all further masking -- and leak
-		 * the regex/mask/flag Datums. Guard the whole body so we always reset
-		 * being_hook and free those Datums before propagating the error.
+		 * STATEMENT: debug_query_string is a process global that must live in
+		 * MessageContext, so copy the masked result there. The original buffer
+		 * is then orphaned but still holds the unmasked secret, so wipe it (we
+		 * do not own it, hence we do not free it).
 		 */
-		PG_TRY();
-		{
-		/* mask STATEMENT error messages */
 		if (debug_query_string)
 		{
 			char	   *orig_query = (char *) debug_query_string;
-
-			replaceMsg_tmp = CStringGetTextDatum(debug_query_string);
-
-			/* First, mask key management function calls if enabled */
-			if (mask_key_log)
-			{
-				convertedMsg = DirectFunctionCall4Coll(textregexreplace,
-													   C_COLLATION_OID,
-													   replaceMsg_tmp,
-													   regex,
-													   mask,
-													   flag);
-				pfree(DatumGetPointer(replaceMsg_tmp));
-				replaceMsg_tmp = convertedMsg;
-			}
-
-			/* Then, mask all string literals if enabled */
-			if (mask_query_literals)
-			{
-				convertedMsg = mask_string_literals(replaceMsg_tmp);
-				pfree(DatumGetPointer(replaceMsg_tmp));
-				replaceMsg_tmp = convertedMsg;
-			}
+			char	   *masked = mask_one(debug_query_string, regex, mask, flag, false);
+			MemoryContext old_mem_context;
 
 			old_mem_context = MemoryContextSwitchTo(MessageContext);
-			debug_query_string = TextDatumGetCString(replaceMsg_tmp);
+			debug_query_string = pstrdup(masked);
 			MemoryContextSwitchTo(old_mem_context);
-
-			/*
-			 * The original query buffer is now orphaned but still holds the
-			 * unmasked secret. Wipe it (do not free -- it is not ours to free)
-			 * so the secret does not linger until MessageContext is reset.
-			 * This keeps STATEMENT consistent with the message/detail/context
-			 * branches, which already secure_memset before reassigning.
-			 */
+			pfree(masked);
 			secure_memset(orig_query, 0, strlen(orig_query) + 1);
-			if (replaceMsg_tmp)
-			{
-				pfree(DatumGetPointer(replaceMsg_tmp));
-			}
 		}
 
-		/* mask normal log messages */
+		/*
+		 * message / detail / internalquery / context are ErrorData fields we
+		 * own: wipe the secret-bearing original, free it, and replace it with
+		 * the masked copy. detail also masks the logged "parameters: ..." tail.
+		 */
 		if (edata->message)
 		{
-			replaceMsg_tmp = CStringGetTextDatum(edata->message);
+			char	   *masked = mask_one(edata->message, regex, mask, flag, false);
 
-			if (mask_key_log)
-			{
-				convertedMsg = DirectFunctionCall4Coll(textregexreplace,
-													   C_COLLATION_OID,
-													   replaceMsg_tmp,
-													   regex,
-													   mask,
-													   flag);
-				pfree(DatumGetPointer(replaceMsg_tmp));
-				replaceMsg_tmp = convertedMsg;
-			}
-
-			if (mask_query_literals)
-			{
-				convertedMsg = mask_string_literals(replaceMsg_tmp);
-				pfree(DatumGetPointer(replaceMsg_tmp));
-				replaceMsg_tmp = convertedMsg;
-			}
-
-			/* do not leave anything relate to key info in memory */
 			secure_memset(edata->message, 0, strlen(edata->message) + 1);
 			pfree(edata->message);
-			edata->message = TextDatumGetCString(replaceMsg_tmp);
-			if (replaceMsg_tmp)
-			{
-				pfree(DatumGetPointer(replaceMsg_tmp));
-			}
+			edata->message = masked;
 		}
 
-		/*
-		 * mask DETAIL error message edata->detail_log never include any query
-		 * message. so we just mask only edata->detail.
-		 */
 		if (edata->detail)
 		{
-			replaceMsg_tmp = CStringGetTextDatum(edata->detail);
+			char	   *masked = mask_one(edata->detail, regex, mask, flag, true);
 
-			if (mask_key_log)
-			{
-				convertedMsg = DirectFunctionCall4Coll(textregexreplace,
-													   C_COLLATION_OID,
-													   replaceMsg_tmp,
-													   regex,
-													   mask,
-													   flag);
-				pfree(DatumGetPointer(replaceMsg_tmp));
-
-				/*
-				 * The following must be execute only in extension protocol. But
-				 * can not judge whether extension protocol or not
-				 */
-				regex_param = CStringGetTextDatum("parameters: .+");
-				replaceMsg_tmp = DirectFunctionCall4Coll(textregexreplace,
-														 C_COLLATION_OID,
-														 convertedMsg,
-														 regex_param,
-														 mask,
-														 flag);
-				pfree(DatumGetPointer(convertedMsg));
-				pfree(DatumGetPointer(regex_param));
-			}
-
-			if (mask_query_literals)
-			{
-				convertedMsg = mask_string_literals(replaceMsg_tmp);
-				pfree(DatumGetPointer(replaceMsg_tmp));
-				replaceMsg_tmp = convertedMsg;
-			}
-
-			/* do not leave anything relate to key info in memory */
 			secure_memset(edata->detail, 0, strlen(edata->detail) + 1);
 			pfree(edata->detail);
-			edata->detail = TextDatumGetCString(replaceMsg_tmp);
-			if (replaceMsg_tmp)
-			{
-				pfree(DatumGetPointer(replaceMsg_tmp));
-			}
+			edata->detail = masked;
 		}
 
-		/*
-		 * QUERY error message if a sql in function failed, then the query is
-		 * printed as QUERY message.
-		 */
 		if (edata->internalquery)
 		{
-			replaceMsg_tmp = CStringGetTextDatum(edata->internalquery);
+			char	   *masked = mask_one(edata->internalquery, regex, mask, flag, false);
 
-			if (mask_key_log)
-			{
-				convertedMsg = DirectFunctionCall4Coll(textregexreplace,
-													   C_COLLATION_OID,
-													   replaceMsg_tmp,
-													   regex,
-													   mask,
-													   flag);
-				pfree(DatumGetPointer(replaceMsg_tmp));
-				replaceMsg_tmp = convertedMsg;
-			}
-
-			if (mask_query_literals)
-			{
-				convertedMsg = mask_string_literals(replaceMsg_tmp);
-				pfree(DatumGetPointer(replaceMsg_tmp));
-				replaceMsg_tmp = convertedMsg;
-			}
-
-			/* do not leave anything relate to key info in memory */
 			secure_memset(edata->internalquery, 0, strlen(edata->internalquery) + 1);
 			pfree(edata->internalquery);
-			edata->internalquery = TextDatumGetCString(replaceMsg_tmp);
-			if (replaceMsg_tmp)
-			{
-				pfree(DatumGetPointer(replaceMsg_tmp));
-			}
+			edata->internalquery = masked;
 		}
 
-		/*
-		 * QUERY context message cipher key is included in edata->context
-		 * messages. So it must be masked
-		 */
 		if (edata->context)
 		{
-			replaceMsg_tmp = CStringGetTextDatum(edata->context);
+			char	   *masked = mask_one(edata->context, regex, mask, flag, false);
 
-			if (mask_key_log)
-			{
-				convertedMsg = DirectFunctionCall4Coll(textregexreplace,
-													   C_COLLATION_OID,
-													   replaceMsg_tmp,
-													   regex,
-													   mask,
-													   flag);
-				pfree(DatumGetPointer(replaceMsg_tmp));
-				replaceMsg_tmp = convertedMsg;
-			}
-
-			if (mask_query_literals)
-			{
-				convertedMsg = mask_string_literals(replaceMsg_tmp);
-				pfree(DatumGetPointer(replaceMsg_tmp));
-				replaceMsg_tmp = convertedMsg;
-			}
-
-			/* do not leave anything relate to key info in memory */
 			secure_memset(edata->context, 0, strlen(edata->context) + 1);
 			pfree(edata->context);
-			edata->context = TextDatumGetCString(replaceMsg_tmp);
-			if (replaceMsg_tmp)
-			{
-				pfree(DatumGetPointer(replaceMsg_tmp));
-			}
+			edata->context = masked;
 		}
-		}
-		PG_CATCH();
-		{
-			/*
-			 * Fail closed: reset the recursion guard and release the regex
-			 * Datums so a transient masking failure cannot permanently disable
-			 * masking or leak memory, then re-propagate the original error.
-			 */
-			being_hook = false;
-			if (regex)
-				pfree(DatumGetPointer(regex));
-			if (mask)
-				pfree(DatumGetPointer(mask));
-			if (flag)
-				pfree(DatumGetPointer(flag));
-			PG_RE_THROW();
-		}
-		PG_END_TRY();
-
+	}
+	PG_CATCH();
+	{
+		/*
+		 * Fail closed: reset the recursion guard and release the regex Datums
+		 * so a transient masking failure cannot permanently disable masking or
+		 * leak memory, then re-propagate the original error.
+		 */
+		being_hook = false;
 		if (regex)
 			pfree(DatumGetPointer(regex));
 		if (mask)
 			pfree(DatumGetPointer(mask));
 		if (flag)
 			pfree(DatumGetPointer(flag));
-		/* protect from recursive call */
-		being_hook = false;
+		PG_RE_THROW();
 	}
+	PG_END_TRY();
+
+	if (regex)
+		pfree(DatumGetPointer(regex));
+	if (mask)
+		pfree(DatumGetPointer(mask));
+	if (flag)
+		pfree(DatumGetPointer(flag));
+	being_hook = false;
 }
 
 /*
@@ -837,13 +719,17 @@ col_enc_bytea_out(PG_FUNCTION_ARGS)
  * @return    true ARG[0] and ARG[1] are equal
  */
 
-Datum
-col_enc_comp_eq_text(PG_FUNCTION_ARGS)
+/*
+ * Shared equality for both encrypted types: compare the decrypted plaintext
+ * (or the raw ciphertext when encryption is disabled). encrypted_text and
+ * encrypted_bytea behave identically here, so both operator functions below
+ * are thin wrappers over this.
+ */
+static bool
+col_enc_eq(bytea *barg1, bytea *barg2)
 {
-	bytea	   *barg1 = PG_GETARG_BYTEA_PP(0);
-	bytea	   *barg2 = PG_GETARG_BYTEA_PP(1);
-	bytea	   *plain1 = NULL;
-	bytea	   *plain2 = NULL;
+	bytea	   *plain1;
+	bytea	   *plain2;
 	bool		result;
 
 	if (encrypt_enable)
@@ -858,6 +744,16 @@ col_enc_comp_eq_text(PG_FUNCTION_ARGS)
 	{
 		result = binary_comparison(barg1, barg2);
 	}
+
+	return result;
+}
+
+Datum
+col_enc_comp_eq_text(PG_FUNCTION_ARGS)
+{
+	bytea	   *barg1 = PG_GETARG_BYTEA_PP(0);
+	bytea	   *barg2 = PG_GETARG_BYTEA_PP(1);
+	bool		result = col_enc_eq(barg1, barg2);
 
 	PG_FREE_IF_COPY(barg1, 0);
 	PG_FREE_IF_COPY(barg2, 1);
@@ -881,22 +777,7 @@ col_enc_comp_eq_bytea(PG_FUNCTION_ARGS)
 {
 	bytea	   *barg1 = PG_GETARG_BYTEA_PP(0);
 	bytea	   *barg2 = PG_GETARG_BYTEA_PP(1);
-	bytea	   *plain1 = NULL;
-	bytea	   *plain2 = NULL;
-	bool		result;
-
-	if (encrypt_enable)
-	{
-		plain1 = decrypt_ciphertext(barg1);
-		plain2 = decrypt_ciphertext(barg2);
-		result = binary_comparison(plain1, plain2);
-		pfree(plain1);
-		pfree(plain2);
-	}
-	else
-	{
-		result = binary_comparison(barg1, barg2);
-	}
+	bool		result = col_enc_eq(barg1, barg2);
 
 	PG_FREE_IF_COPY(barg1, 0);
 	PG_FREE_IF_COPY(barg2, 1);

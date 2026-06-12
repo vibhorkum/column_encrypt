@@ -37,6 +37,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   default; set to `off` for full observability
 - Key version header now uses network byte order (big-endian) instead of native endianness
 
+### Internal
+- Refactored the `emit_log_hook` masking code: the five copy-pasted per-field
+  blocks now share a single `mask_one()` helper (behavior unchanged, ~120 fewer
+  lines), making the `PG_TRY` guard and secret-wipe logic single-sourced
+- Deduplicated the encrypted-type equality operators (`col_enc_comp_eq_text` /
+  `col_enc_comp_eq_bytea`) onto a shared `col_enc_eq()` helper
+- Removed dead `backup_log_min_*` globals
+
 ### Fixed
 - Missing `encrypt.enable` check in full re-encryption function
 
