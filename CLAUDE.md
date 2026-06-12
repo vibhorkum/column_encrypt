@@ -386,7 +386,24 @@ encrypt.blind_index(value, hmac_key)               -- Searchable hash
 -- Introspection
 encrypt.keys()                                     -- List all keys
 encrypt.status()                                   -- Quick status check
+encrypt.is_flagged(col)                            -- True if value uses current (flagged) format
 ```
+
+### Legacy ciphertext format (deprecation in progress)
+
+Three on-the-wire header formats exist (see `extract_key_versions_raw` in
+`column_encrypt.c`): the current **flagged** big-endian format (high bit
+`0x8000` set), and two legacy unflagged formats (pre-v3.0 native byte order,
+v3.0 network byte order). The legacy decode path in `decrypt_ciphertext` is
+**deprecated and slated for removal in the next major release**.
+
+- `encrypt.is_flagged(encrypted_text|encrypted_bytea)` (C: `enc_is_flagged`)
+  reports whether a value is in the current format. It is the audit primitive.
+- `encrypt.rotate()` re-encrypts rows where the key version differs **or** the
+  format is not flagged, so it doubles as the legacy-format migrator.
+- Removal (D-6) must NOT happen until a release after operators have had a
+  migration window; migration requires the legacy keys loaded and cannot be done
+  by `ALTER EXTENSION`. See README "Migrating legacy ciphertext".
 
 ### Version History
 

@@ -12,6 +12,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   generator (via pgcrypto `gen_random_bytes`) so keys are full-entropy and never
   typed as a SQL literal. Granted to `column_encrypt_user`, revoked from PUBLIC,
   in both the fresh install and the 3.3→4.0 upgrade
+- `encrypt.is_flagged(encrypted_text)` / `encrypt.is_flagged(encrypted_bytea)` —
+  predicate that reports whether a value uses the current (flagged) ciphertext
+  header format. Operators can audit remaining legacy data with
+  `SELECT count(*) FROM tbl WHERE col IS NOT NULL AND NOT encrypt.is_flagged(col)`.
+  Granted to `column_encrypt_user`
+- `encrypt.rotate()` now also re-encrypts rows still in the legacy (pre-flag)
+  header format, not just rows on a stale key version, so a single rotate()
+  migrates a column fully to the flagged format
+
+### Deprecated
+- Decoding of legacy pre-flag ciphertext formats (pre-v3.0 native byte order and
+  v3.0 network byte order without the format flag) is deprecated and will be
+  **removed in the next major release**. After removal, only the flagged format
+  (written since this release) will be decryptable. **Before upgrading to that
+  release**, migrate every encrypted column while legacy keys are loaded:
+  `SELECT encrypt.rotate('schema', 'table', 'column');` and confirm
+  `encrypt.is_flagged()` reports zero legacy rows. The legacy decode path already
+  emits a one-time WARNING when it is exercised.
 - PostgreSQL 19 Beta 1 support (build + CI), with a source-build Docker image for
   pre-release verification
 - DEK minimum length validation (16 bytes) for cryptographic strength

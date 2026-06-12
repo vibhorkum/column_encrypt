@@ -186,6 +186,17 @@ CREATE FUNCTION enc_key_version(encrypted_text) RETURNS integer
 CREATE FUNCTION enc_key_version(encrypted_bytea) RETURNS integer
     LANGUAGE c IMMUTABLE STRICT AS 'column_encrypt', 'enc_key_version_bytea';
 
+-- Ciphertext format predicate: true for the current (flagged) header format,
+-- false for legacy pre-flag data. Used by rotate() to re-encrypt legacy rows,
+-- and by operators to audit remaining legacy data before the legacy decode path
+-- is removed in a future major release:
+--   SELECT count(*) FROM tbl WHERE col IS NOT NULL AND NOT encrypt.is_flagged(col);
+CREATE FUNCTION is_flagged(encrypted_text) RETURNS boolean
+    LANGUAGE c IMMUTABLE STRICT AS 'column_encrypt', 'enc_is_flagged';
+
+CREATE FUNCTION is_flagged(encrypted_bytea) RETURNS boolean
+    LANGUAGE c IMMUTABLE STRICT AS 'column_encrypt', 'enc_is_flagged';
+
 -- Session keyring introspection (user-accessible)
 CREATE FUNCTION loaded_cipher_key_versions() RETURNS integer[]
     LANGUAGE c STABLE AS 'column_encrypt', 'enc_loaded_key_versions';
@@ -207,6 +218,8 @@ REVOKE EXECUTE ON FUNCTION pgstat_actv_mask() FROM PUBLIC;
 REVOKE EXECUTE ON FUNCTION loaded_cipher_key_versions() FROM PUBLIC;
 REVOKE EXECUTE ON FUNCTION enc_key_version(encrypted_text) FROM PUBLIC;
 REVOKE EXECUTE ON FUNCTION enc_key_version(encrypted_bytea) FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION is_flagged(encrypted_text) FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION is_flagged(encrypted_bytea) FROM PUBLIC;
 
 /*
  * =============================================================================
@@ -682,16 +695,21 @@ BEGIN
     END IF;
 
     LOOP
+        -- Re-encrypt rows whose key version differs from the active version OR
+        -- whose ciphertext is still in the legacy (pre-flag) header format, so a
+        -- single rotate() also migrates legacy data to the unambiguous flagged
+        -- format ahead of the legacy decode path being removed in a future major.
         v_sql := format(
             'WITH batch AS (
                 SELECT ctid FROM %I.%I
                 WHERE %I IS NOT NULL
-                  AND @extschema@.enc_key_version(%I) <> current_setting(''encrypt.key_version'')::integer
+                  AND (@extschema@.enc_key_version(%I) <> current_setting(''encrypt.key_version'')::integer
+                       OR NOT @extschema@.is_flagged(%I))
                 LIMIT %s
             )
             UPDATE %I.%I AS t SET %I = t.%I::text::%s
             FROM batch WHERE t.ctid = batch.ctid',
-            schema_name, table_name, column_name, column_name, batch_size,
+            schema_name, table_name, column_name, column_name, column_name, batch_size,
             schema_name, table_name, column_name, column_name, v_col_type_qualified
         );
         EXECUTE v_sql;
@@ -928,6 +946,9 @@ GRANT EXECUTE ON FUNCTION status() TO column_encrypt_user;
 GRANT EXECUTE ON FUNCTION blind_index(TEXT, TEXT) TO column_encrypt_user;
 -- Session introspection helper (see INTERNAL HELPER FUNCTIONS section)
 GRANT EXECUTE ON FUNCTION loaded_cipher_key_versions() TO column_encrypt_user;
+-- Ciphertext format audit (lets users find legacy data needing re-encryption)
+GRANT EXECUTE ON FUNCTION is_flagged(encrypted_text) TO column_encrypt_user;
+GRANT EXECUTE ON FUNCTION is_flagged(encrypted_bytea) TO column_encrypt_user;
 
 -- Revoke PUBLIC access to encrypt schema functions
 REVOKE EXECUTE ON FUNCTION register_key(TEXT, TEXT, BOOLEAN) FROM PUBLIC;

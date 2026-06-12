@@ -153,6 +153,18 @@ REVOKE EXECUTE ON FUNCTION enc_rm_key() FROM PUBLIC;
 REVOKE EXECUTE ON FUNCTION pgstat_actv_mask() FROM PUBLIC;
 REVOKE EXECUTE ON FUNCTION loaded_cipher_key_versions() FROM PUBLIC;
 
+-- is_flagged: ciphertext format predicate, new in v4.0. Used by rotate() to
+-- migrate legacy data to the flagged format and by operators to audit how much
+-- legacy data remains. New function, so set least-privilege access explicitly.
+CREATE OR REPLACE FUNCTION is_flagged(encrypted_text) RETURNS boolean
+    LANGUAGE c IMMUTABLE STRICT AS 'column_encrypt', 'enc_is_flagged';
+CREATE OR REPLACE FUNCTION is_flagged(encrypted_bytea) RETURNS boolean
+    LANGUAGE c IMMUTABLE STRICT AS 'column_encrypt', 'enc_is_flagged';
+REVOKE EXECUTE ON FUNCTION is_flagged(encrypted_text) FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION is_flagged(encrypted_bytea) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION is_flagged(encrypted_text) TO column_encrypt_user;
+GRANT EXECUTE ON FUNCTION is_flagged(encrypted_bytea) TO column_encrypt_user;
+
 /*
  * =============================================================================
  * REFRESH ENCRYPT.* FUNCTION BODIES TO V4.0 DEFINITIONS
@@ -551,16 +563,21 @@ BEGIN
     END IF;
 
     LOOP
+        -- Re-encrypt rows whose key version differs from the active version OR
+        -- whose ciphertext is still in the legacy (pre-flag) header format, so a
+        -- single rotate() also migrates legacy data to the unambiguous flagged
+        -- format ahead of the legacy decode path being removed in a future major.
         v_sql := format(
             'WITH batch AS (
                 SELECT ctid FROM %I.%I
                 WHERE %I IS NOT NULL
-                  AND @extschema@.enc_key_version(%I) <> current_setting(''encrypt.key_version'')::integer
+                  AND (@extschema@.enc_key_version(%I) <> current_setting(''encrypt.key_version'')::integer
+                       OR NOT @extschema@.is_flagged(%I))
                 LIMIT %s
             )
             UPDATE %I.%I AS t SET %I = t.%I::text::%s
             FROM batch WHERE t.ctid = batch.ctid',
-            schema_name, table_name, column_name, column_name, batch_size,
+            schema_name, table_name, column_name, column_name, column_name, batch_size,
             schema_name, table_name, column_name, column_name, v_col_type_qualified
         );
         EXECUTE v_sql;

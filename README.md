@@ -301,12 +301,45 @@ All encryption functions are in the `encrypt` schema:
 | `encrypt.unload_key()` | `void` | Securely removes all loaded keys from session memory. |
 | `encrypt.activate_key(key_id integer)` | `boolean` | Sets a key as active for new encryptions (retires previous active key). |
 | `encrypt.revoke_key(key_id integer)` | `boolean` | Prevents a key from being loaded. |
-| `encrypt.rotate(schema text, table text, column text, batch_size integer DEFAULT 10000)` | `bigint` | Re-encrypts entire column with the active key. `batch_size` controls internal UPDATE chunk size. Returns total rows processed. |
+| `encrypt.rotate(schema text, table text, column text, batch_size integer DEFAULT 10000)` | `bigint` | Re-encrypts the column with the active key. Also re-encrypts any rows still in the legacy (pre-flag) ciphertext format, migrating them to the current format. `batch_size` controls internal UPDATE chunk size. Returns total rows processed. |
+| `encrypt.is_flagged(encrypted_text)` / `encrypt.is_flagged(encrypted_bytea)` | `boolean` | Returns true if the value uses the current (flagged) ciphertext format, false for legacy pre-flag data. Audit remaining legacy data with `SELECT count(*) FROM tbl WHERE col IS NOT NULL AND NOT encrypt.is_flagged(col)`. |
 | `encrypt.verify(schema text, table text, column text, sample_size integer DEFAULT 100)` | `setof record` | Verifies encryption integrity by sampling rows. Returns a result row describing the outcome (`ok`, or `error` with a count of rows that failed to decrypt). Structural/precondition problems (missing column, non-encrypted column, insufficient privilege) raise an exception, consistent with `rotate()`. |
 | `encrypt.keys()` | `setof record` | Lists all registered keys with state and metadata. |
 | `encrypt.status()` | `record` | Returns quick status: key_loaded, active_key_version, encrypted_column_count. |
 | `encrypt.blind_index(value text, hmac_key text)` | `text` | Returns a SHA-256 HMAC blind index for searchable lookups. |
 | `encrypt.loaded_cipher_key_versions()` | `integer[]` | Returns key versions currently loaded in session (metadata only). |
+
+---
+
+## Migrating legacy ciphertext (deprecation notice)
+
+Ciphertext written before the current format flag (pre-v3.0 native byte order and
+v3.0 network byte order without the flag) is still decryptable today, but that
+**legacy decode path will be removed in the next major release**. After removal,
+only the current flagged format is decryptable.
+
+Migrate **before** upgrading to that release, while the legacy key(s) are loaded:
+
+```sql
+-- 1. Load the key(s) that can decrypt the legacy data
+SELECT encrypt.load_key('passphrase', all_versions => true);
+
+-- 2. Find columns/rows still in the legacy format
+SELECT count(*) FROM mytable
+ WHERE secret IS NOT NULL AND NOT encrypt.is_flagged(secret);
+
+-- 3. Re-encrypt each encrypted column (rewrites legacy rows to the flagged format)
+SELECT encrypt.rotate('public', 'mytable', 'secret');
+
+-- 4. Confirm zero legacy rows remain before upgrading
+SELECT count(*) FROM mytable
+ WHERE secret IS NOT NULL AND NOT encrypt.is_flagged(secret);  -- expect 0
+```
+
+`ALTER EXTENSION` cannot perform this migration (it has no passphrase and does
+not know which columns are encrypted), so it must be run by an operator with the
+keys loaded. Un-migrated data becomes undecryptable after the legacy path is
+removed and can then only be recovered from backups.
 
 ---
 

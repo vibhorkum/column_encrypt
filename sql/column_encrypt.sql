@@ -312,6 +312,28 @@ DROP TABLE test_verify_enc;
 RESET ROLE;
 
 -- =============================================================================
+-- CIPHERTEXT FORMAT (is_flagged / legacy-data audit)
+-- =============================================================================
+
+SET ROLE regress_user;
+
+CREATE TABLE test_format (id serial, secret encrypted_text, raw encrypted_bytea);
+INSERT INTO test_format(secret, raw) VALUES ('fmt-1', 'fmt-1'::bytea), ('fmt-2', 'fmt-2'::bytea);
+
+-- Data written by the current code is always in the flagged format
+SELECT bool_and(encrypt.is_flagged(secret)) AS text_all_flagged FROM test_format;
+SELECT bool_and(encrypt.is_flagged(raw)) AS bytea_all_flagged FROM test_format;
+
+-- Audit query operators run before removing legacy support: expect 0
+SELECT count(*) AS legacy_rows
+  FROM test_format
+ WHERE secret IS NOT NULL AND NOT encrypt.is_flagged(secret);
+
+DROP TABLE test_format;
+
+RESET ROLE;
+
+-- =============================================================================
 -- NULL HANDLING
 -- =============================================================================
 

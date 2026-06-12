@@ -162,6 +162,7 @@ PG_FUNCTION_INFO_V1(enc_text_regclass);
 PG_FUNCTION_INFO_V1(enc_hash_encrted_data);
 PG_FUNCTION_INFO_V1(enc_key_version_text);
 PG_FUNCTION_INFO_V1(enc_key_version_bytea);
+PG_FUNCTION_INFO_V1(enc_is_flagged);
 PG_FUNCTION_INFO_V1(enc_loaded_key_versions);
 PG_FUNCTION_INFO_V1(enc_store_key);
 PG_FUNCTION_INFO_V1(enc_store_prv_key);
@@ -920,6 +921,28 @@ enc_key_version_bytea(PG_FUNCTION_ARGS)
 
 	PG_FREE_IF_COPY(cipher, 0);
 	PG_RETURN_INT32(key_version);
+}
+
+/*
+ * enc_is_flagged - true if the ciphertext uses the current (flagged) header
+ * format, false if it is legacy pre-flag data that should be re-encrypted.
+ *
+ * Bound to both encrypt.is_flagged(encrypted_text) and
+ * encrypt.is_flagged(encrypted_bytea). Used by rotate() to target legacy-format
+ * rows, and by operators to audit how much legacy data remains before the
+ * legacy decode path is removed in a future major release.
+ */
+Datum
+enc_is_flagged(PG_FUNCTION_ARGS)
+{
+	bytea	   *cipher = PG_GETARG_BYTEA_PP(0);
+	int			version;
+	int			native_ver;
+	bool		is_flagged;
+
+	extract_key_versions_raw(cipher, &version, &native_ver, &is_flagged);
+	PG_FREE_IF_COPY(cipher, 0);
+	PG_RETURN_BOOL(is_flagged);
 }
 
 Datum

@@ -142,6 +142,14 @@ SELECT encrypt.rotate('public', 'mytable', 'secret_col');
 SELECT encrypt.rotate('public', 'mytable', 'secret_col', 1000);
 ```
 
+> **Legacy ciphertext:** data encrypted by v3.x (and earlier) uses an older
+> header format whose decode path is deprecated and will be removed in the next
+> major release. Running `encrypt.rotate()` on each encrypted column also
+> migrates it to the current format. Audit what remains with
+> `SELECT count(*) FROM mytable WHERE secret_col IS NOT NULL AND NOT encrypt.is_flagged(secret_col)`
+> and ensure it reaches zero before that release. See README "Migrating legacy
+> ciphertext".
+
 ### Verification
 
 **Before (v3.1):**
