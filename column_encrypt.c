@@ -576,12 +576,13 @@ col_enc_text_in(PG_FUNCTION_ARGS)
 	char	   *input_text = PG_GETARG_CSTRING(0);	/* input plain text
 													 * parameter */
 	bytea	   *encrypted_data = NULL;	/* encryption data */
-	bytea	   *result = NULL;	/* header + encyrpted_data  */
 	bytea	   *plain_data = NULL;
 
 	/* if encrypt_enable is true, encrypting plain text and return */
 	if (encrypt_enable)
 	{
+		bytea	   *result;	/* header + encrypted_data */
+
 		plain_data = (bytea *) DatumGetPointer(DirectFunctionCall1(textin, CStringGetDatum(input_text)));
 		encrypted_data = pg_col_encrypt(plain_data);
 		pfree(plain_data);
@@ -615,12 +616,12 @@ col_enc_text_out(PG_FUNCTION_ARGS)
 	bytea	   *input_data = PG_GETARG_BYTEA_PP(0); /* pointer of input
 													 * ciphertext  */
 	Datum		result;
-	bytea	   *plain_data = NULL;
 
 	/* if encrypt_enable is true, decrypt input data and return */
 	if (encrypt_enable)
 	{
-		plain_data = decrypt_ciphertext(input_data);
+		bytea	   *plain_data = decrypt_ciphertext(input_data);
+
 		result = DirectFunctionCall1(textout, PointerGetDatum(plain_data));
 		pfree(plain_data);
 	}
@@ -652,12 +653,13 @@ col_enc_bytea_in(PG_FUNCTION_ARGS)
 	char	   *input_text = PG_GETARG_CSTRING(0);	/* input plain text
 													 * parameter */
 	bytea	   *encrypted_data = NULL;	/* encryption data */
-	bytea	   *result = NULL;	/* header + encrypted_data */
 	bytea	   *plain_data = NULL;
 
 	/* if encrypt_enable is true, encrypting plain text and return */
 	if (encrypt_enable)
 	{
+		bytea	   *result;	/* header + encrypted_data */
+
 		/* get key and encryption algorithm and encrypt data */
 		plain_data = (bytea *) DatumGetPointer(DirectFunctionCall1(byteain, CStringGetDatum(input_text)));
 		encrypted_data = pg_col_encrypt(plain_data);
@@ -691,12 +693,12 @@ col_enc_bytea_out(PG_FUNCTION_ARGS)
 	bytea	   *input_data = PG_GETARG_BYTEA_PP(0); /* pointer of input
 													 * ciphertext  */
 	Datum		result;
-	bytea	   *plain_data = NULL;
 
 	/* if encrypt_enable is true, decrypt input data and return */
 	if (encrypt_enable)
 	{
-		plain_data = decrypt_ciphertext(input_data);
+		bytea	   *plain_data = decrypt_ciphertext(input_data);
+
 		result = DirectFunctionCall1(byteaout, PointerGetDatum(plain_data));
 		pfree(plain_data);
 	}
@@ -729,14 +731,13 @@ col_enc_bytea_out(PG_FUNCTION_ARGS)
 static bool
 col_enc_eq(bytea *barg1, bytea *barg2)
 {
-	bytea	   *plain1;
-	bytea	   *plain2;
 	bool		result;
 
 	if (encrypt_enable)
 	{
-		plain1 = decrypt_ciphertext(barg1);
-		plain2 = decrypt_ciphertext(barg2);
+		bytea	   *plain1 = decrypt_ciphertext(barg1);
+		bytea	   *plain2 = decrypt_ciphertext(barg2);
+
 		result = binary_comparison(plain1, plain2);
 		pfree(plain1);
 		pfree(plain2);
@@ -881,13 +882,12 @@ Datum
 enc_hash_encrted_data(PG_FUNCTION_ARGS)
 {
 	bytea	   *cipher = PG_GETARG_BYTEA_PP(0);
-	bytea	   *plain = NULL;
-
 	Datum		result;
 
 	if (encrypt_enable)
 	{
-		plain = decrypt_ciphertext(cipher);
+		bytea	   *plain = decrypt_ciphertext(cipher);
+
 		result = hash_any((unsigned char *) VARDATA_ANY(plain),
 					  VARSIZE_ANY_EXHDR(plain));
 		pfree(plain);
