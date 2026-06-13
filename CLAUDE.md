@@ -33,7 +33,8 @@ PostgreSQL must be running with `shared_preload_libraries = 'column_encrypt'` in
   - Type I/O functions with encrypt/decrypt on read/write
   - Session-scoped keyring (process-local memory)
   - Log masking via `emit_log_hook`
-  - GUC variables (`encrypt.enable`, `encrypt.key_version`)
+  - GUC variables (all `PGC_SUSET`): `encrypt.enable`, `encrypt.key_version`,
+    `encrypt.mask_key_log` (default on), `encrypt.mask_query_literals` (default on)
 
 - **SQL files** - Extension installation and upgrade scripts:
   - `column_encrypt--4.0.sql` - Clean install (default version)
@@ -222,9 +223,13 @@ When modifying SQL functions:
 
 10. **SECURITY DEFINER functions must not allow privilege escalation**:
     - Dynamic SQL on user-supplied table/column names must verify caller privileges
-    - Use `has_table_privilege(session_user(), table, 'SELECT'/'UPDATE')` before dynamic queries
-    - Use `has_column_privilege(session_user(), table, column, 'SELECT'/'UPDATE')` for column access
+    - Check against the **effective role** (the `v_effective_role` pattern above),
+      NOT `session_user` alone, so `SET ROLE` privilege reduction is honored:
+      `has_table_privilege(v_effective_role, table, 'SELECT'/'UPDATE')`
+    - Use `has_column_privilege(v_effective_role, table, column, ...)` for column access
     - Return error or raise exception if caller lacks required privilege
+    - This is regression-tested: a `column_encrypt_user` lacking table rights must be
+      denied by `rotate()`/`verify()` (see `test_priv_guard` in the test suite)
 
 11. **Avoid duplicate helper logic**:
     - Centralize common patterns (e.g., pgcrypto schema lookup) in internal helper functions
@@ -359,7 +364,10 @@ When modifying SQL functions:
    - C-level behavior can often be tested via SQL wrapper functions
 
 3. **Test C extension behavior via SQL wrappers when possible**:
-   - Type send/receive functions can be called directly
+   - `send` functions (`col_enc_send_*`, take the encrypted type) can be called
+     directly from SQL and their blocking is tested. `recv` functions take
+     `internal` and cannot be called from SQL, so their identical blocking is
+     verified by code review, not a SQL test.
    - Error conditions can be caught in PL/pgSQL exception handlers
 
 4. **Test both encrypted types symmetrically**:

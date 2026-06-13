@@ -64,9 +64,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Removed dead `backup_log_min_*` globals
 
 ### Fixed
+- `encrypt.load_key()` no longer clears the session keyring before validating its
+  argument — an empty/NULL passphrase used to wipe already-loaded keys and then error
+- `encrypt.verify()` no longer swallows statement cancellation: the per-row
+  decrypt handler re-raises `query_canceled` instead of counting it as a decrypt
+  failure (it still tolerates genuine decryption failures)
+- `encrypt.generate_key(NULL)` now raises the intended `invalid_parameter_value`
+  instead of falling through to a confusing pgcrypto error
+- `add_header_to_encrpt_data` now sizes the result from `VARSIZE_ANY_EXHDR`
+  consistently (no longer mixes `VARSIZE`/`VARSIZE_ANY_EXHDR`)
 - Missing `encrypt.enable` check in full re-encryption function
 
 ### Security
+- Upgrade parity: the 3.3→4.0 upgrade now revokes `enc_key_version()` from PUBLIC,
+  matching the fresh install, so an upgraded database does not leave the
+  key-version metadata reader executable by PUBLIC
+- Added regression coverage for the SECURITY DEFINER privilege-escalation guard:
+  a `column_encrypt_user` lacking table rights is denied by `rotate()`/`verify()`
 - Hardened the `emit_log_hook` masking path: wrapped it in `PG_TRY/PG_CATCH` so a
   transient masking failure can no longer leave the recursion guard set and
   permanently disable masking for the session; wiped the orphaned `STATEMENT`

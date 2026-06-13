@@ -498,6 +498,37 @@ END;
 $$;
 RESET ROLE;
 
+-- Privilege-escalation guard: a caller WITH column_encrypt_user but WITHOUT
+-- UPDATE/SELECT on the target table must still be denied by rotate()/verify(),
+-- even though the SECURITY DEFINER owner could access the table. Create the
+-- table as the (superuser) test owner and never grant regress_user any rights.
+CREATE TABLE test_priv_guard (id serial, secret encrypted_text);
+
+SET ROLE regress_user;
+-- rotate() checks UPDATE on the effective role
+DO $$
+BEGIN
+    PERFORM encrypt.rotate('public', 'test_priv_guard', 'secret');
+    RAISE EXCEPTION 'encrypt.rotate unexpectedly succeeded without table privilege';
+EXCEPTION
+    WHEN insufficient_privilege THEN
+        RAISE NOTICE 'encrypt.rotate denied for caller lacking UPDATE privilege';
+END;
+$$;
+-- verify() checks SELECT on the effective role
+DO $$
+BEGIN
+    PERFORM * FROM encrypt.verify('public', 'test_priv_guard', 'secret');
+    RAISE EXCEPTION 'encrypt.verify unexpectedly succeeded without table privilege';
+EXCEPTION
+    WHEN insufficient_privilege THEN
+        RAISE NOTICE 'encrypt.verify denied for caller lacking SELECT privilege';
+END;
+$$;
+RESET ROLE;
+
+DROP TABLE test_priv_guard;
+
 -- Empty passphrase should be rejected
 SET ROLE regress_user;
 DO $$

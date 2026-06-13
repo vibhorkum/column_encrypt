@@ -1237,19 +1237,25 @@ add_header_to_encrpt_data(bytea *encrypted_data)
 {
 	bytea	   *result = NULL;
 	uint16_t	key_ver_net;
+	int			payload_len = VARSIZE_ANY_EXHDR(encrypted_data);
 
-	result = (bytea *) palloc(VARSIZE(encrypted_data) + sizeof(uint16_t));
+	/*
+	 * Use the toast-aware payload length consistently for both allocation and
+	 * the copy, so the result's declared size always matches the bytes written
+	 * (a plain VARSIZE() here would mis-size a short-header/compressed input).
+	 */
+	result = (bytea *) palloc(VARHDRSZ + sizeof(uint16_t) + payload_len);
 
 	/*
 	 * Add key version header with network-order flag (bit 15) set.
 	 * This makes new ciphertext unambiguous - the flag indicates the version
 	 * is in network byte order in the low 15 bits.
 	 */
-	SET_VARSIZE(result, VARSIZE(encrypted_data) + sizeof(uint16_t));
+	SET_VARSIZE(result, VARHDRSZ + sizeof(uint16_t) + payload_len);
 	key_ver_net = pg_hton16((uint16_t) (KEY_VERSION_FLAG_NETWORK | current_key_version));
 	memcpy(VARDATA(result), &key_ver_net, sizeof(uint16_t));
 	memcpy((VARDATA(result) + sizeof(uint16_t)), VARDATA_ANY(encrypted_data),
-		   VARSIZE_ANY_EXHDR(encrypted_data));
+		   payload_len);
 	return result;
 }
 

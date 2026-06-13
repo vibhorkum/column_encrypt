@@ -389,7 +389,7 @@ DECLARE
     v_pgcrypto_schema TEXT;
     v_key TEXT;
 BEGIN
-    IF num_bytes < 16 THEN
+    IF num_bytes IS NULL OR num_bytes < 16 THEN
         RAISE EXCEPTION 'key length must be at least 16 bytes'
             USING ERRCODE = 'invalid_parameter_value',
             HINT = 'Use 32 bytes for AES-256 security';
@@ -437,15 +437,17 @@ BEGIN
     PERFORM @extschema@.pgstat_actv_mask();
     SET LOCAL track_activities = off;
 
-    -- Save previous GUC value for restore on failure
-    v_prev_key_version := current_setting('encrypt.key_version', true);
-
-    PERFORM @extschema@.enc_rm_key();
-
+    -- Validate input BEFORE clearing the session keyring, so a bad call
+    -- (e.g. empty passphrase) does not destroy the caller's loaded keys.
     IF passphrase IS NULL OR passphrase = '' THEN
         RAISE EXCEPTION 'passphrase cannot be null or empty'
             USING ERRCODE = 'invalid_parameter_value';
     END IF;
+
+    -- Save previous GUC value for restore on failure
+    v_prev_key_version := current_setting('encrypt.key_version', true);
+
+    PERFORM @extschema@.enc_rm_key();
 
     -- Look up pgcrypto schema dynamically to avoid hardcoding
     v_pgcrypto_schema := @extschema@._pgcrypto_schema();
@@ -805,7 +807,11 @@ BEGIN
             EXECUTE format('SELECT %I::text FROM %I.%I WHERE ctid = $1',
                 column_name, schema_name, table_name) USING rec.ctid;
             v_ok := v_ok + 1;
-        EXCEPTION WHEN OTHERS THEN NULL;
+        EXCEPTION
+            -- Let statement cancellation propagate; only genuine decryption
+            -- failures should be counted as failed rows.
+            WHEN query_canceled THEN RAISE;
+            WHEN OTHERS THEN NULL;
         END;
     END LOOP;
 

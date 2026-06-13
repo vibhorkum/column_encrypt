@@ -152,6 +152,10 @@ REVOKE EXECUTE ON FUNCTION enc_store_key(text, text) FROM PUBLIC;
 REVOKE EXECUTE ON FUNCTION enc_rm_key() FROM PUBLIC;
 REVOKE EXECUTE ON FUNCTION pgstat_actv_mask() FROM PUBLIC;
 REVOKE EXECUTE ON FUNCTION loaded_cipher_key_versions() FROM PUBLIC;
+-- Parity with fresh v4.0 install: deny PUBLIC the key-version metadata reader,
+-- which legacy (pre-v4.0) installs may have left executable by PUBLIC.
+REVOKE EXECUTE ON FUNCTION enc_key_version(encrypted_text) FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION enc_key_version(encrypted_bytea) FROM PUBLIC;
 
 -- is_flagged: ciphertext format predicate, new in v4.0. Used by rotate() to
 -- migrate legacy data to the flagged format and by operators to audit how much
@@ -286,7 +290,7 @@ DECLARE
     v_pgcrypto_schema TEXT;
     v_key TEXT;
 BEGIN
-    IF num_bytes < 16 THEN
+    IF num_bytes IS NULL OR num_bytes < 16 THEN
         RAISE EXCEPTION 'key length must be at least 16 bytes'
             USING ERRCODE = 'invalid_parameter_value',
             HINT = 'Use 32 bytes for AES-256 security';
@@ -333,15 +337,17 @@ BEGIN
     PERFORM @extschema@.pgstat_actv_mask();
     SET LOCAL track_activities = off;
 
-    -- Save previous GUC value for restore on failure
-    v_prev_key_version := current_setting('encrypt.key_version', true);
-
-    PERFORM @extschema@.enc_rm_key();
-
+    -- Validate input BEFORE clearing the session keyring, so a bad call
+    -- (e.g. empty passphrase) does not destroy the caller's loaded keys.
     IF passphrase IS NULL OR passphrase = '' THEN
         RAISE EXCEPTION 'passphrase cannot be null or empty'
             USING ERRCODE = 'invalid_parameter_value';
     END IF;
+
+    -- Save previous GUC value for restore on failure
+    v_prev_key_version := current_setting('encrypt.key_version', true);
+
+    PERFORM @extschema@.enc_rm_key();
 
     -- Look up pgcrypto schema dynamically to avoid hardcoding
     v_pgcrypto_schema := @extschema@._pgcrypto_schema();
@@ -667,7 +673,11 @@ BEGIN
             EXECUTE format('SELECT %I::text FROM %I.%I WHERE ctid = $1',
                 column_name, schema_name, table_name) USING rec.ctid;
             v_ok := v_ok + 1;
-        EXCEPTION WHEN OTHERS THEN NULL;
+        EXCEPTION
+            -- Let statement cancellation propagate; only genuine decryption
+            -- failures should be counted as failed rows.
+            WHEN query_canceled THEN RAISE;
+            WHEN OTHERS THEN NULL;
         END;
     END LOOP;
 
