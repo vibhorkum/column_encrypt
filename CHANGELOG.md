@@ -8,6 +8,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `encrypt.generate_key(num_bytes integer DEFAULT 32)` — CSPRNG-backed hex DEK
+  generator (via pgcrypto `gen_random_bytes`) so keys are full-entropy and never
+  typed as a SQL literal. Granted to `column_encrypt_user`, revoked from PUBLIC,
+  in both the fresh install and the 3.3→4.0 upgrade
+- `encrypt.is_flagged(encrypted_text)` / `encrypt.is_flagged(encrypted_bytea)` —
+  predicate that reports whether a value uses the current (flagged) ciphertext
+  header format. Operators can audit remaining legacy data with
+  `SELECT count(*) FROM tbl WHERE col IS NOT NULL AND NOT encrypt.is_flagged(col)`.
+  Granted to `column_encrypt_user`
+- `encrypt.rotate()` now also re-encrypts rows still in the legacy (pre-flag)
+  header format, not just rows on a stale key version, so a single rotate()
+  migrates a column fully to the flagged format
+
+### Deprecated
+- Decoding of legacy pre-flag ciphertext formats (pre-v3.0 native byte order and
+  v3.0 network byte order without the format flag) is deprecated and will be
+  **removed in the next major release**. After removal, only the flagged format
+  (written since this release) will be decryptable. **Before upgrading to that
+  release**, migrate every encrypted column while legacy keys are loaded:
+  `SELECT encrypt.rotate('schema', 'table', 'column');` and confirm
+  `encrypt.is_flagged()` reports zero legacy rows. The legacy decode path already
+  emits a one-time WARNING when it is exercised.
+- PostgreSQL 19 Beta 1 support (build + CI), with a source-build Docker image for
+  pre-release verification
 - DEK minimum length validation (16 bytes) for cryptographic strength
 - Additional regression tests for NULL handling, equality comparison, and hash consistency
 - Network byte order (big-endian) for key version header to ensure cross-platform compatibility
@@ -17,12 +41,54 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Documentation for INSERT/UPDATE log masking via `encrypt.mask_query_literals` GUC in README and CLAUDE.md
 
 ### Changed
+- `encrypt.verify()` now raises on structural/precondition problems (missing
+  column `undefined_column`, non-encrypted column `wrong_object_type`,
+  insufficient privilege `insufficient_privilege`) instead of returning a
+  `status = 'error'` row, making it consistent with `encrypt.rotate()`. Result
+  rows are now reserved for actual verification outcomes (`ok`, or `error` with
+  a count of rows that failed to decrypt)
+- Install instructions now state the required `CREATE SCHEMA encrypt;` step
+  before `CREATE EXTENSION` (the extension is fixed to the `encrypt` schema and
+  PostgreSQL does not auto-create it)
+- `encrypt.mask_query_literals` now defaults to `on` (was `off`). Plaintext in
+  INSERT/UPDATE statements against encrypted columns is masked in query logs by
+  default; set to `off` for full observability
 - Key version header now uses network byte order (big-endian) instead of native endianness
 
+### Internal
+- Refactored the `emit_log_hook` masking code: the five copy-pasted per-field
+  blocks now share a single `mask_one()` helper (behavior unchanged, ~120 fewer
+  lines), making the `PG_TRY` guard and secret-wipe logic single-sourced
+- Deduplicated the encrypted-type equality operators (`col_enc_comp_eq_text` /
+  `col_enc_comp_eq_bytea`) onto a shared `col_enc_eq()` helper
+- Removed dead `backup_log_min_*` globals
+
 ### Fixed
+- `encrypt.load_key()` no longer clears the session keyring before validating its
+  argument — an empty/NULL passphrase used to wipe already-loaded keys and then error
+- `encrypt.verify()` no longer swallows statement cancellation: the per-row
+  decrypt handler re-raises `query_canceled` instead of counting it as a decrypt
+  failure (it still tolerates genuine decryption failures)
+- `encrypt.generate_key(NULL)` now raises the intended `invalid_parameter_value`
+  instead of falling through to a confusing pgcrypto error
+- `add_header_to_encrpt_data` now sizes the result from `VARSIZE_ANY_EXHDR`
+  consistently (no longer mixes `VARSIZE`/`VARSIZE_ANY_EXHDR`)
 - Missing `encrypt.enable` check in full re-encryption function
 
 ### Security
+- Upgrade parity: the 3.3→4.0 upgrade now revokes `enc_key_version()` from PUBLIC,
+  matching the fresh install, so an upgraded database does not leave the
+  key-version metadata reader executable by PUBLIC
+- Added regression coverage for the SECURITY DEFINER privilege-escalation guard:
+  a `column_encrypt_user` lacking table rights is denied by `rotate()`/`verify()`
+- Hardened the `emit_log_hook` masking path: wrapped it in `PG_TRY/PG_CATCH` so a
+  transient masking failure can no longer leave the recursion guard set and
+  permanently disable masking for the session; wiped the orphaned `STATEMENT`
+  query buffer so unmasked secrets do not linger in `MessageContext`
+- Invalidate the cached pgcrypto `encrypt()`/`decrypt()` OIDs on `pg_proc` changes
+  so dropping/recreating pgcrypto mid-session can no longer call a stale OID
+- `encrypt.mask_query_literals` defaults to `on` (see Changed) to keep plaintext
+  out of query logs by default
 - Fixed log masking for v4.0 API functions: `encrypt.register_key()` and `encrypt.blind_index()` 
   were not being masked in PostgreSQL logs (STATEMENT, CONTEXT). DEK, passphrase, and HMAC key
   arguments could leak into server logs on validation errors. The emit_log_hook regex now

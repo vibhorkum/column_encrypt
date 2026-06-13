@@ -4,11 +4,11 @@ set -euo pipefail
 PG_MAJOR="${1:-18}"
 
 case "${PG_MAJOR}" in
-  14|15|16|17|18)
+  14|15|16|17|18|19)
     ;;
   *)
     echo "Unsupported PostgreSQL version: ${PG_MAJOR}" >&2
-    echo "Usage: $0 [14|15|16|17|18]" >&2
+    echo "Usage: $0 [14|15|16|17|18|19]" >&2
     exit 1
     ;;
 esac

@@ -5,15 +5,18 @@
 -- This is the clean, simplified API for transparent column-level encryption.
 --
 -- Usage:
---   1. CREATE EXTENSION column_encrypt;
---   2. SET search_path TO public, encrypt;  -- or ALTER DATABASE ... SET
---   3. SELECT encrypt.register_key('your-32-byte-key', 'passphrase');
---   4. SELECT encrypt.load_key('passphrase');
---   5. CREATE TABLE t (data encrypted_text);
---   6. INSERT/SELECT works transparently
+--   1. CREATE SCHEMA encrypt;  -- REQUIRED FIRST: the extension is fixed to the
+--                              -- "encrypt" schema (relocatable = false) and
+--                              -- PostgreSQL does NOT auto-create it.
+--   2. CREATE EXTENSION column_encrypt;
+--   3. SET search_path TO public, encrypt;  -- or ALTER DATABASE ... SET
+--   4. SELECT encrypt.register_key(encrypt.generate_key(), 'passphrase');
+--   5. SELECT encrypt.load_key('passphrase');
+--   6. CREATE TABLE t (data encrypted_text);
+--   7. INSERT/SELECT works transparently
 --
 -- Key rotation:
---   1. SELECT encrypt.register_key('new-key', 'passphrase');
+--   1. SELECT encrypt.register_key(encrypt.generate_key(), 'passphrase');
 --   2. SELECT encrypt.load_key('passphrase', all_versions => true);
 --   3. SELECT encrypt.activate_key(2);
 --   4. SELECT encrypt.rotate('public', 'tablename', 'column');
@@ -183,6 +186,17 @@ CREATE FUNCTION enc_key_version(encrypted_text) RETURNS integer
 CREATE FUNCTION enc_key_version(encrypted_bytea) RETURNS integer
     LANGUAGE c IMMUTABLE STRICT AS 'column_encrypt', 'enc_key_version_bytea';
 
+-- Ciphertext format predicate: true for the current (flagged) header format,
+-- false for legacy pre-flag data. Used by rotate() to re-encrypt legacy rows,
+-- and by operators to audit remaining legacy data before the legacy decode path
+-- is removed in a future major release:
+--   SELECT count(*) FROM tbl WHERE col IS NOT NULL AND NOT encrypt.is_flagged(col);
+CREATE FUNCTION is_flagged(encrypted_text) RETURNS boolean
+    LANGUAGE c IMMUTABLE STRICT AS 'column_encrypt', 'enc_is_flagged';
+
+CREATE FUNCTION is_flagged(encrypted_bytea) RETURNS boolean
+    LANGUAGE c IMMUTABLE STRICT AS 'column_encrypt', 'enc_is_flagged';
+
 -- Session keyring introspection (user-accessible)
 CREATE FUNCTION loaded_cipher_key_versions() RETURNS integer[]
     LANGUAGE c STABLE AS 'column_encrypt', 'enc_loaded_key_versions';
@@ -204,6 +218,8 @@ REVOKE EXECUTE ON FUNCTION pgstat_actv_mask() FROM PUBLIC;
 REVOKE EXECUTE ON FUNCTION loaded_cipher_key_versions() FROM PUBLIC;
 REVOKE EXECUTE ON FUNCTION enc_key_version(encrypted_text) FROM PUBLIC;
 REVOKE EXECUTE ON FUNCTION enc_key_version(encrypted_bytea) FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION is_flagged(encrypted_text) FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION is_flagged(encrypted_bytea) FROM PUBLIC;
 
 /*
  * =============================================================================
@@ -358,6 +374,47 @@ COMMENT ON FUNCTION register_key(TEXT, TEXT, BOOLEAN) IS
     'Registers a new encryption key. Returns the assigned key ID.';
 
 /*
+ * generate_key - Generate a cryptographically strong DEK
+ *
+ * Returns a hex-encoded random key suitable for passing to register_key().
+ * Generating the key inside the database (rather than typing a literal into a
+ * SQL statement) keeps it out of statement logs and guarantees full entropy
+ * from a CSPRNG instead of a hand-chosen, possibly weak ASCII string.
+ */
+CREATE FUNCTION generate_key(num_bytes INTEGER DEFAULT 32) RETURNS TEXT
+    LANGUAGE plpgsql VOLATILE SECURITY DEFINER
+    SET search_path TO pg_catalog
+AS $$
+DECLARE
+    v_pgcrypto_schema TEXT;
+    v_key TEXT;
+BEGIN
+    IF num_bytes IS NULL OR num_bytes < 16 THEN
+        RAISE EXCEPTION 'key length must be at least 16 bytes'
+            USING ERRCODE = 'invalid_parameter_value',
+            HINT = 'Use 32 bytes for AES-256 security';
+    END IF;
+
+    -- Look up pgcrypto schema dynamically to avoid hardcoding
+    v_pgcrypto_schema := @extschema@._pgcrypto_schema();
+    IF v_pgcrypto_schema IS NULL THEN
+        RAISE EXCEPTION 'pgcrypto extension is not installed'
+            USING ERRCODE = 'feature_not_supported';
+    END IF;
+
+    -- Dynamic SQL to call pgcrypto in its actual schema (prevents search_path hijacking)
+    EXECUTE format('SELECT pg_catalog.encode(%I.gen_random_bytes($1), ''hex'')', v_pgcrypto_schema)
+       INTO v_key
+      USING num_bytes;
+
+    RETURN v_key;
+END;
+$$;
+
+COMMENT ON FUNCTION generate_key(INTEGER) IS
+    'Generates a hex-encoded random DEK (default 32 bytes) for register_key().';
+
+/*
  * load_key - Load key(s) into session memory
  */
 CREATE FUNCTION load_key(
@@ -380,15 +437,17 @@ BEGIN
     PERFORM @extschema@.pgstat_actv_mask();
     SET LOCAL track_activities = off;
 
-    -- Save previous GUC value for restore on failure
-    v_prev_key_version := current_setting('encrypt.key_version', true);
-
-    PERFORM @extschema@.enc_rm_key();
-
+    -- Validate input BEFORE clearing the session keyring, so a bad call
+    -- (e.g. empty passphrase) does not destroy the caller's loaded keys.
     IF passphrase IS NULL OR passphrase = '' THEN
         RAISE EXCEPTION 'passphrase cannot be null or empty'
             USING ERRCODE = 'invalid_parameter_value';
     END IF;
+
+    -- Save previous GUC value for restore on failure
+    v_prev_key_version := current_setting('encrypt.key_version', true);
+
+    PERFORM @extschema@.enc_rm_key();
 
     -- Look up pgcrypto schema dynamically to avoid hardcoding
     v_pgcrypto_schema := @extschema@._pgcrypto_schema();
@@ -638,16 +697,21 @@ BEGIN
     END IF;
 
     LOOP
+        -- Re-encrypt rows whose key version differs from the active version OR
+        -- whose ciphertext is still in the legacy (pre-flag) header format, so a
+        -- single rotate() also migrates legacy data to the unambiguous flagged
+        -- format ahead of the legacy decode path being removed in a future major.
         v_sql := format(
             'WITH batch AS (
                 SELECT ctid FROM %I.%I
                 WHERE %I IS NOT NULL
-                  AND @extschema@.enc_key_version(%I) <> current_setting(''encrypt.key_version'')::integer
+                  AND (@extschema@.enc_key_version(%I) <> current_setting(''encrypt.key_version'')::integer
+                       OR NOT @extschema@.is_flagged(%I))
                 LIMIT %s
             )
             UPDATE %I.%I AS t SET %I = t.%I::text::%s
             FROM batch WHERE t.ctid = batch.ctid',
-            schema_name, table_name, column_name, column_name, batch_size,
+            schema_name, table_name, column_name, column_name, column_name, batch_size,
             schema_name, table_name, column_name, column_name, v_col_type_qualified
         );
         EXECUTE v_sql;
@@ -701,12 +765,14 @@ BEGIN
      WHERE n.nspname = schema_name AND c.relname = table_name
        AND a.attname = column_name AND a.attnum > 0 AND NOT a.attisdropped;
 
+    -- Structural / precondition failures raise (consistent with rotate()).
+    -- Result rows are reserved for actual verification outcomes below.
     IF v_col_type IS NULL THEN
-        status := 'error'; message := 'column not found'; RETURN NEXT; RETURN;
+        RAISE EXCEPTION 'column not found' USING ERRCODE = 'undefined_column';
     END IF;
 
     IF v_col_type NOT IN ('encrypted_text', 'encrypted_bytea') THEN
-        status := 'error'; message := 'not an encrypted column'; RETURN NEXT; RETURN;
+        RAISE EXCEPTION 'not an encrypted column' USING ERRCODE = 'wrong_object_type';
     END IF;
 
     -- Verify effective role has SELECT privilege (honors SET ROLE, prevents escalation)
@@ -715,7 +781,8 @@ BEGIN
         pg_catalog.format('%I.%I', schema_name, table_name),
         'SELECT'
     ) THEN
-        status := 'error'; message := 'permission denied for table'; RETURN NEXT; RETURN;
+        RAISE EXCEPTION 'permission denied for table %.%', schema_name, table_name
+            USING ERRCODE = 'insufficient_privilege';
     END IF;
 
     IF NOT pg_catalog.has_column_privilege(
@@ -724,7 +791,8 @@ BEGIN
         column_name,
         'SELECT'
     ) THEN
-        status := 'error'; message := 'permission denied for column'; RETURN NEXT; RETURN;
+        RAISE EXCEPTION 'permission denied for column %', column_name
+            USING ERRCODE = 'insufficient_privilege';
     END IF;
 
     EXECUTE format('SELECT count(*) FROM %I.%I WHERE %I IS NOT NULL',
@@ -739,7 +807,11 @@ BEGIN
             EXECUTE format('SELECT %I::text FROM %I.%I WHERE ctid = $1',
                 column_name, schema_name, table_name) USING rec.ctid;
             v_ok := v_ok + 1;
-        EXCEPTION WHEN OTHERS THEN NULL;
+        EXCEPTION
+            -- Let statement cancellation propagate; only genuine decryption
+            -- failures should be counted as failed rows.
+            WHEN query_canceled THEN RAISE;
+            WHEN OTHERS THEN NULL;
         END;
     END LOOP;
 
@@ -868,6 +940,7 @@ COMMENT ON ROLE column_encrypt_user IS
 -- Grant schema and function access
 GRANT USAGE ON SCHEMA @extschema@ TO column_encrypt_user;
 GRANT EXECUTE ON FUNCTION register_key(TEXT, TEXT, BOOLEAN) TO column_encrypt_user;
+GRANT EXECUTE ON FUNCTION generate_key(INTEGER) TO column_encrypt_user;
 GRANT EXECUTE ON FUNCTION load_key(TEXT, BOOLEAN) TO column_encrypt_user;
 GRANT EXECUTE ON FUNCTION unload_key() TO column_encrypt_user;
 GRANT EXECUTE ON FUNCTION activate_key(INTEGER) TO column_encrypt_user;
@@ -879,9 +952,13 @@ GRANT EXECUTE ON FUNCTION status() TO column_encrypt_user;
 GRANT EXECUTE ON FUNCTION blind_index(TEXT, TEXT) TO column_encrypt_user;
 -- Session introspection helper (see INTERNAL HELPER FUNCTIONS section)
 GRANT EXECUTE ON FUNCTION loaded_cipher_key_versions() TO column_encrypt_user;
+-- Ciphertext format audit (lets users find legacy data needing re-encryption)
+GRANT EXECUTE ON FUNCTION is_flagged(encrypted_text) TO column_encrypt_user;
+GRANT EXECUTE ON FUNCTION is_flagged(encrypted_bytea) TO column_encrypt_user;
 
 -- Revoke PUBLIC access to encrypt schema functions
 REVOKE EXECUTE ON FUNCTION register_key(TEXT, TEXT, BOOLEAN) FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION generate_key(INTEGER) FROM PUBLIC;
 REVOKE EXECUTE ON FUNCTION load_key(TEXT, BOOLEAN) FROM PUBLIC;
 REVOKE EXECUTE ON FUNCTION unload_key() FROM PUBLIC;
 REVOKE EXECUTE ON FUNCTION activate_key(INTEGER) FROM PUBLIC;

@@ -17,7 +17,10 @@ RUN apt-get update && \
     mkdir -p /usr/share/keyrings && \
     curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc | \
       gpg --dearmor -o /usr/share/keyrings/postgresql.gpg && \
-    echo "deb [signed-by=/usr/share/keyrings/postgresql.gpg] https://apt.postgresql.org/pub/repos/apt noble-pgdg main" \
+    # Beta/RC majors (>= 19) are published only in the "-pgdg-testing" suite;
+    # stable majors live in "-pgdg". Enable testing for beta builds.
+    if [ "${PG_MAJOR}" -ge 19 ]; then SUITE="noble-pgdg-testing main noble-pgdg main"; else SUITE="noble-pgdg main"; fi && \
+    echo "deb [signed-by=/usr/share/keyrings/postgresql.gpg] https://apt.postgresql.org/pub/repos/apt ${SUITE}" \
       > /etc/apt/sources.list.d/pgdg.list && \
     apt-get update && \
     apt-get install -y --no-install-recommends \

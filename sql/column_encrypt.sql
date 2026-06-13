@@ -39,6 +39,7 @@ GRANT CREATE ON SCHEMA public TO regress_user;
 
 -- Verify privilege grants
 SELECT has_function_privilege('regress_user', 'encrypt.register_key(text,text,boolean)', 'EXECUTE');
+SELECT has_function_privilege('regress_user', 'encrypt.generate_key(integer)', 'EXECUTE');
 SELECT has_function_privilege('regress_user', 'encrypt.load_key(text,boolean)', 'EXECUTE');
 SELECT has_function_privilege('regress_user', 'encrypt.unload_key()', 'EXECUTE');
 SELECT has_function_privilege('regress_user', 'encrypt.keys()', 'EXECUTE');
@@ -286,15 +287,49 @@ INSERT INTO test_verify_enc(secret) VALUES ('verify-test-1'), ('verify-test-2');
 SELECT status, total_rows, sampled_rows, decrypted_ok
   FROM encrypt.verify('public', 'test_verify_enc', 'secret');
 
--- Test with invalid column
-SELECT status, message
-  FROM encrypt.verify('public', 'test_verify_enc', 'nonexistent');
+-- Test with invalid column (structural error -> raises, consistent with rotate)
+DO $$
+BEGIN
+    PERFORM * FROM encrypt.verify('public', 'test_verify_enc', 'nonexistent');
+    RAISE EXCEPTION 'encrypt.verify unexpectedly succeeded for missing column';
+EXCEPTION WHEN undefined_column THEN
+    RAISE NOTICE 'encrypt.verify raised undefined_column for missing column';
+END;
+$$;
 
--- Test with non-encrypted column
-SELECT status, message
-  FROM encrypt.verify('public', 'test_verify_enc', 'id');
+-- Test with non-encrypted column (structural error -> raises)
+DO $$
+BEGIN
+    PERFORM * FROM encrypt.verify('public', 'test_verify_enc', 'id');
+    RAISE EXCEPTION 'encrypt.verify unexpectedly succeeded for non-encrypted column';
+EXCEPTION WHEN wrong_object_type THEN
+    RAISE NOTICE 'encrypt.verify raised wrong_object_type for non-encrypted column';
+END;
+$$;
 
 DROP TABLE test_verify_enc;
+
+RESET ROLE;
+
+-- =============================================================================
+-- CIPHERTEXT FORMAT (is_flagged / legacy-data audit)
+-- =============================================================================
+
+SET ROLE regress_user;
+
+CREATE TABLE test_format (id serial, secret encrypted_text, raw encrypted_bytea);
+INSERT INTO test_format(secret, raw) VALUES ('fmt-1', 'fmt-1'::bytea), ('fmt-2', 'fmt-2'::bytea);
+
+-- Data written by the current code is always in the flagged format
+SELECT bool_and(encrypt.is_flagged(secret)) AS text_all_flagged FROM test_format;
+SELECT bool_and(encrypt.is_flagged(raw)) AS bytea_all_flagged FROM test_format;
+
+-- Audit query operators run before removing legacy support: expect 0
+SELECT count(*) AS legacy_rows
+  FROM test_format
+ WHERE secret IS NOT NULL AND NOT encrypt.is_flagged(secret);
+
+DROP TABLE test_format;
 
 RESET ROLE;
 
@@ -463,6 +498,37 @@ END;
 $$;
 RESET ROLE;
 
+-- Privilege-escalation guard: a caller WITH column_encrypt_user but WITHOUT
+-- UPDATE/SELECT on the target table must still be denied by rotate()/verify(),
+-- even though the SECURITY DEFINER owner could access the table. Create the
+-- table as the (superuser) test owner and never grant regress_user any rights.
+CREATE TABLE test_priv_guard (id serial, secret encrypted_text);
+
+SET ROLE regress_user;
+-- rotate() checks UPDATE on the effective role
+DO $$
+BEGIN
+    PERFORM encrypt.rotate('public', 'test_priv_guard', 'secret');
+    RAISE EXCEPTION 'encrypt.rotate unexpectedly succeeded without table privilege';
+EXCEPTION
+    WHEN insufficient_privilege THEN
+        RAISE NOTICE 'encrypt.rotate denied for caller lacking UPDATE privilege';
+END;
+$$;
+-- verify() checks SELECT on the effective role
+DO $$
+BEGIN
+    PERFORM * FROM encrypt.verify('public', 'test_priv_guard', 'secret');
+    RAISE EXCEPTION 'encrypt.verify unexpectedly succeeded without table privilege';
+EXCEPTION
+    WHEN insufficient_privilege THEN
+        RAISE NOTICE 'encrypt.verify denied for caller lacking SELECT privilege';
+END;
+$$;
+RESET ROLE;
+
+DROP TABLE test_priv_guard;
+
 -- Empty passphrase should be rejected
 SET ROLE regress_user;
 DO $$
@@ -577,6 +643,36 @@ SELECT loaded_cipher_key_versions();
 
 -- Status should show no key loaded
 SELECT key_loaded FROM encrypt.status();
+
+-- =============================================================================
+-- KEY GENERATION (generate_key)
+-- =============================================================================
+
+SET ROLE regress_user;
+
+-- Default is 32 bytes -> 64 hex characters
+SELECT length(encrypt.generate_key()) AS keylen_default;
+
+-- Explicit size -> 2 hex characters per byte
+SELECT length(encrypt.generate_key(16)) AS keylen_16;
+
+-- Output is lowercase hex
+SELECT encrypt.generate_key() ~ '^[0-9a-f]+$' AS is_hex;
+
+-- Two calls produce different keys (CSPRNG, not constant)
+SELECT encrypt.generate_key() <> encrypt.generate_key() AS keys_differ;
+
+-- Requests below the 16-byte minimum are rejected
+DO $$
+BEGIN
+    PERFORM encrypt.generate_key(8);
+    RAISE EXCEPTION 'generate_key unexpectedly succeeded with < 16 bytes';
+EXCEPTION WHEN invalid_parameter_value THEN
+    RAISE NOTICE 'generate_key rejected key shorter than 16 bytes';
+END;
+$$;
+
+RESET ROLE;
 
 -- =============================================================================
 -- CLEANUP

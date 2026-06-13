@@ -25,51 +25,81 @@ jobs:
 
       - name: Run cppcheck on C code
         run: |
+          # -UPG_MODULE_MAGIC_EXT: cppcheck does not have the PG 18+ macro
+          # definition, so it parses PG_MODULE_MAGIC_EXT(.name=...) as a
+          # designated initializer and reports a false syntaxError. Undefining
+          # it makes cppcheck analyze the equivalent PG_MODULE_MAGIC branch,
+          # which it handles correctly. Real code analysis is unaffected.
           cppcheck --enable=warning,style,performance \
             --suppress=missingIncludeSystem \
             --error-exitcode=1 \
             --inline-suppr \
+            -UPG_MODULE_MAGIC_EXT \
             column_encrypt.c
 
   build-and-test:
     name: PostgreSQL ${{ matrix.pg_version }}
     runs-on: ubuntu-latest
+    # PG 19 is still beta: packages live in the pgdg-testing suite and may be
+    # republished frequently, so don't let it fail the overall build.
+    continue-on-error: ${{ matrix.pg_version == 19 }}
 
     strategy:
       fail-fast: false
       matrix:
-        pg_version: [14, 15, 16, 17, 18]
+        pg_version: [14, 15, 16, 17, 18, 19]
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Install PostgreSQL ${{ matrix.pg_version }}
+        id: setup
         run: |
           sudo apt-get update
           sudo apt-get install -y curl ca-certificates
           curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc \
             | sudo gpg --dearmor -o /usr/share/keyrings/postgresql.gpg
-          echo "deb [signed-by=/usr/share/keyrings/postgresql.gpg] \
-            https://apt.postgresql.org/pub/repos/apt \
-            $(lsb_release -cs)-pgdg main" \
-            | sudo tee /etc/apt/sources.list.d/pgdg.list
+          CODENAME="$(lsb_release -cs)"
+          # Stable majors live in "-pgdg"; beta/RC majors (>= 19) are published
+          # in "-pgdg-testing". Use SEPARATE deb lines -- a single line listing
+          # two suites makes apt parse the second suite as a component.
+          {
+            echo "deb [signed-by=/usr/share/keyrings/postgresql.gpg] https://apt.postgresql.org/pub/repos/apt ${CODENAME}-pgdg main"
+            if [ "${{ matrix.pg_version }}" -ge 19 ]; then
+              echo "deb [signed-by=/usr/share/keyrings/postgresql.gpg] https://apt.postgresql.org/pub/repos/apt ${CODENAME}-pgdg-testing main"
+            fi
+          } | sudo tee /etc/apt/sources.list.d/pgdg.list
           sudo apt-get update
-          sudo apt-get install -y \
-            postgresql-${{ matrix.pg_version }} \
-            postgresql-server-dev-${{ matrix.pg_version }} \
-            postgresql-contrib-${{ matrix.pg_version }}
+          # A beta major's core server packages may not be published yet (the
+          # repo can carry only the postgresql-NN-* extension stubs). Detect that
+          # and skip this leg cleanly instead of failing.
+          if sudo apt-get install -y --no-install-recommends --dry-run \
+               postgresql-server-dev-${{ matrix.pg_version }} >/dev/null 2>&1; then
+            echo "available=true" >> "$GITHUB_OUTPUT"
+            sudo apt-get install -y \
+              postgresql-${{ matrix.pg_version }} \
+              postgresql-server-dev-${{ matrix.pg_version }} \
+              postgresql-contrib-${{ matrix.pg_version }}
+          else
+            echo "available=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::PostgreSQL ${{ matrix.pg_version }} core packages are not yet published in pgdg; skipping this leg."
+          fi
 
       - name: Set pg_config path
+        if: steps.setup.outputs.available == 'true'
         run: echo "/usr/lib/postgresql/${{ matrix.pg_version }}/bin" >> $GITHUB_PATH
 
       - name: Build extension
+        if: steps.setup.outputs.available == 'true'
         run: make
 
       - name: Install extension
+        if: steps.setup.outputs.available == 'true'
         run: sudo make install PG_CONFIG=/usr/lib/postgresql/${{ matrix.pg_version }}/bin/pg_config
 
       - name: Run regression tests
+        if: steps.setup.outputs.available == 'true'
         run: |
           export PGDATA=$(mktemp -d)
           export PGPORT=54321
@@ -88,7 +118,7 @@ jobs:
           pg_ctl -D "$PGDATA" stop
 
       - name: Verify 2.0 to 3.0 upgrade path
-        if: matrix.pg_version == 14 || matrix.pg_version == 18
+        if: steps.setup.outputs.available == 'true' && (matrix.pg_version == 14 || matrix.pg_version == 18 || matrix.pg_version == 19)
         run: |
           export PGDATA=$(mktemp -d)
           export PGPORT=54322
@@ -139,7 +169,7 @@ jobs:
           pg_ctl -D "$PGDATA" stop
 
       - name: Verify 3.1 to 3.3 upgrade path (deprecation release)
-        if: matrix.pg_version == 14 || matrix.pg_version == 18
+        if: steps.setup.outputs.available == 'true' && (matrix.pg_version == 14 || matrix.pg_version == 18 || matrix.pg_version == 19)
         run: |
           export PGDATA=$(mktemp -d)
           export PGPORT=54323
@@ -183,7 +213,7 @@ jobs:
           pg_ctl -D "$PGDATA" stop
 
       - name: Verify 3.3 to 4.0 upgrade path (clean release)
-        if: matrix.pg_version == 14 || matrix.pg_version == 18
+        if: steps.setup.outputs.available == 'true' && (matrix.pg_version == 14 || matrix.pg_version == 18 || matrix.pg_version == 19)
         run: |
           export PGDATA=$(mktemp -d)
           export PGPORT=54324
@@ -227,7 +257,7 @@ jobs:
           pg_ctl -D "$PGDATA" stop
 
       - name: Test v4.0 fresh install
-        if: matrix.pg_version == 18
+        if: steps.setup.outputs.available == 'true' && (matrix.pg_version == 18 || matrix.pg_version == 19)
         run: |
           export PGDATA=$(mktemp -d)
           export PGPORT=54325
@@ -275,7 +305,7 @@ jobs:
           pg_ctl -D "$PGDATA" stop
 
       - name: Verify upgrade vs fresh install function parity
-        if: matrix.pg_version == 18
+        if: steps.setup.outputs.available == 'true' && (matrix.pg_version == 18 || matrix.pg_version == 19)
         run: |
           export PGDATA=$(mktemp -d)
           export PGPORT=54326

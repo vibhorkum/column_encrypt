@@ -33,7 +33,8 @@ PostgreSQL must be running with `shared_preload_libraries = 'column_encrypt'` in
   - Type I/O functions with encrypt/decrypt on read/write
   - Session-scoped keyring (process-local memory)
   - Log masking via `emit_log_hook`
-  - GUC variables (`encrypt.enable`, `encrypt.key_version`)
+  - GUC variables (all `PGC_SUSET`): `encrypt.enable`, `encrypt.key_version`,
+    `encrypt.mask_key_log` (default on), `encrypt.mask_query_literals` (default on)
 
 - **SQL files** - Extension installation and upgrade scripts:
   - `column_encrypt--4.0.sql` - Clean install (default version)
@@ -120,8 +121,12 @@ STATEMENT: INSERT INTO patients (ssn) VALUES ('***');
 ```
 
 **Trade-offs**:
-- `encrypt.mask_query_literals = on`: Masks ALL string literals (reduced observability)
-- `encrypt.mask_query_literals = off` (default): Full observability but sensitive data may leak
+- `encrypt.mask_query_literals = on` (default): Masks ALL string literals (reduced observability)
+- `encrypt.mask_query_literals = off`: Full observability but sensitive data may leak
+
+**Default is `on`**: the extension exists to keep plaintext out of the database,
+so it defaults to keeping plaintext out of the logs as well. Operators who need
+full query observability (and accept the leakage risk) can set it to `off`.
 
 **Best practices for production**:
 1. Enable `encrypt.mask_query_literals = on` in `postgresql.conf` for databases with encrypted columns
@@ -218,9 +223,13 @@ When modifying SQL functions:
 
 10. **SECURITY DEFINER functions must not allow privilege escalation**:
     - Dynamic SQL on user-supplied table/column names must verify caller privileges
-    - Use `has_table_privilege(session_user(), table, 'SELECT'/'UPDATE')` before dynamic queries
-    - Use `has_column_privilege(session_user(), table, column, 'SELECT'/'UPDATE')` for column access
+    - Check against the **effective role** (the `v_effective_role` pattern above),
+      NOT `session_user` alone, so `SET ROLE` privilege reduction is honored:
+      `has_table_privilege(v_effective_role, table, 'SELECT'/'UPDATE')`
+    - Use `has_column_privilege(v_effective_role, table, column, ...)` for column access
     - Return error or raise exception if caller lacks required privilege
+    - This is regression-tested: a `column_encrypt_user` lacking table rights must be
+      denied by `rotate()`/`verify()` (see `test_priv_guard` in the test suite)
 
 11. **Avoid duplicate helper logic**:
     - Centralize common patterns (e.g., pgcrypto schema lookup) in internal helper functions
@@ -355,7 +364,10 @@ When modifying SQL functions:
    - C-level behavior can often be tested via SQL wrapper functions
 
 3. **Test C extension behavior via SQL wrappers when possible**:
-   - Type send/receive functions can be called directly
+   - `send` functions (`col_enc_send_*`, take the encrypted type) can be called
+     directly from SQL and their blocking is tested. `recv` functions take
+     `internal` and cannot be called from SQL, so their identical blocking is
+     verified by code review, not a SQL test.
    - Error conditions can be caught in PL/pgSQL exception handlers
 
 4. **Test both encrypted types symmetrically**:
@@ -367,6 +379,7 @@ When modifying SQL functions:
 
 ```sql
 -- Key management
+encrypt.generate_key([num_bytes])                  -- CSPRNG hex DEK (default 32 bytes)
 encrypt.register_key(dek, passphrase, [activate])  -- Returns key_id
 encrypt.load_key(passphrase, [all_versions])       -- Load into session
 encrypt.unload_key()                               -- Clear from session
@@ -381,7 +394,24 @@ encrypt.blind_index(value, hmac_key)               -- Searchable hash
 -- Introspection
 encrypt.keys()                                     -- List all keys
 encrypt.status()                                   -- Quick status check
+encrypt.is_flagged(col)                            -- True if value uses current (flagged) format
 ```
+
+### Legacy ciphertext format (deprecation in progress)
+
+Three on-the-wire header formats exist (see `extract_key_versions_raw` in
+`column_encrypt.c`): the current **flagged** big-endian format (high bit
+`0x8000` set), and two legacy unflagged formats (pre-v3.0 native byte order,
+v3.0 network byte order). The legacy decode path in `decrypt_ciphertext` is
+**deprecated and slated for removal in the next major release**.
+
+- `encrypt.is_flagged(encrypted_text|encrypted_bytea)` (C: `enc_is_flagged`)
+  reports whether a value is in the current format. It is the audit primitive.
+- `encrypt.rotate()` re-encrypts rows where the key version differs **or** the
+  format is not flagged, so it doubles as the legacy-format migrator.
+- Removal (D-6) must NOT happen until a release after operators have had a
+  migration window; migration requires the legacy keys loaded and cannot be done
+  by `ALTER EXTENSION`. See README "Migrating legacy ciphertext".
 
 ### Version History
 

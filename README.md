@@ -201,7 +201,7 @@ After installation, the following GUC parameters are available (see [GUC Paramet
 |---|---|---|
 | `encrypt.enable` | `on` | Enable/disable column encryption (superuser only) |
 | `encrypt.mask_key_log` | `on` | Mask known sensitive key-management calls in PostgreSQL logs (superuser only) |
-| `encrypt.mask_query_literals` | `off` | Mask string literals in PostgreSQL log messages (superuser only) |
+| `encrypt.mask_query_literals` | `on` | Mask string literals in PostgreSQL log messages so plaintext in INSERT/UPDATE statements does not leak to logs; set `off` for full query observability (superuser only) |
 | `encrypt.key_version` | `1` | Key version written into ciphertext header (superuser only) |
 
 ---
@@ -215,6 +215,13 @@ Connect as a user with `column_encrypt_user` role and register your Data Encrypt
 ```sql
 -- Log masking is automatic, no ceremony needed
 SELECT encrypt.register_key('my-secret-data-key', 'my-master-passphrase');
+```
+
+Prefer a generated key over a hand-chosen one — it has full entropy and never
+appears as a literal in your statement logs:
+
+```sql
+SELECT encrypt.register_key(encrypt.generate_key(), 'my-master-passphrase');
 ```
 
 ### Step 2 — Load the key in your session
@@ -288,17 +295,51 @@ All encryption functions are in the `encrypt` schema:
 
 | Function | Returns | Description |
 |---|---|---|
+| `encrypt.generate_key(num_bytes integer DEFAULT 32)` | `text` | Returns a hex-encoded random DEK from a CSPRNG (`gen_random_bytes`). Pass the result to `register_key()` to avoid weak, hand-chosen keys and to keep the key out of statement logs. Minimum 16 bytes. |
 | `encrypt.register_key(dek text, passphrase text, activate boolean DEFAULT true)` | `integer` | Wraps the DEK with the passphrase using AES-256/S2K and stores it. Returns the assigned key_id. |
 | `encrypt.load_key(passphrase text, all_versions boolean DEFAULT false)` | `boolean` | Loads key(s) into session memory. Use `all_versions => true` during rotation. |
 | `encrypt.unload_key()` | `void` | Securely removes all loaded keys from session memory. |
 | `encrypt.activate_key(key_id integer)` | `boolean` | Sets a key as active for new encryptions (retires previous active key). |
 | `encrypt.revoke_key(key_id integer)` | `boolean` | Prevents a key from being loaded. |
-| `encrypt.rotate(schema text, table text, column text, batch_size integer DEFAULT 10000)` | `bigint` | Re-encrypts entire column with the active key. `batch_size` controls internal UPDATE chunk size. Returns total rows processed. |
-| `encrypt.verify(schema text, table text, column text, sample_size integer DEFAULT 100)` | `setof record` | Verifies encryption integrity by sampling rows. |
+| `encrypt.rotate(schema text, table text, column text, batch_size integer DEFAULT 10000)` | `bigint` | Re-encrypts the column with the active key. Also re-encrypts any rows still in the legacy (pre-flag) ciphertext format, migrating them to the current format. `batch_size` controls internal UPDATE chunk size. Returns total rows processed. |
+| `encrypt.is_flagged(encrypted_text)` / `encrypt.is_flagged(encrypted_bytea)` | `boolean` | Returns true if the value uses the current (flagged) ciphertext format, false for legacy pre-flag data. Audit remaining legacy data with `SELECT count(*) FROM tbl WHERE col IS NOT NULL AND NOT encrypt.is_flagged(col)`. |
+| `encrypt.verify(schema text, table text, column text, sample_size integer DEFAULT 100)` | `setof record` | Verifies encryption integrity by sampling rows. Returns a result row describing the outcome (`ok`, or `error` with a count of rows that failed to decrypt). Structural/precondition problems (missing column, non-encrypted column, insufficient privilege) raise an exception, consistent with `rotate()`. |
 | `encrypt.keys()` | `setof record` | Lists all registered keys with state and metadata. |
 | `encrypt.status()` | `record` | Returns quick status: key_loaded, active_key_version, encrypted_column_count. |
 | `encrypt.blind_index(value text, hmac_key text)` | `text` | Returns a SHA-256 HMAC blind index for searchable lookups. |
 | `encrypt.loaded_cipher_key_versions()` | `integer[]` | Returns key versions currently loaded in session (metadata only). |
+
+---
+
+## Migrating legacy ciphertext (deprecation notice)
+
+Ciphertext written before the current format flag (pre-v3.0 native byte order and
+v3.0 network byte order without the flag) is still decryptable today, but that
+**legacy decode path will be removed in the next major release**. After removal,
+only the current flagged format is decryptable.
+
+Migrate **before** upgrading to that release, while the legacy key(s) are loaded:
+
+```sql
+-- 1. Load the key(s) that can decrypt the legacy data
+SELECT encrypt.load_key('passphrase', all_versions => true);
+
+-- 2. Find columns/rows still in the legacy format
+SELECT count(*) FROM mytable
+ WHERE secret IS NOT NULL AND NOT encrypt.is_flagged(secret);
+
+-- 3. Re-encrypt each encrypted column (rewrites legacy rows to the flagged format)
+SELECT encrypt.rotate('public', 'mytable', 'secret');
+
+-- 4. Confirm zero legacy rows remain before upgrading
+SELECT count(*) FROM mytable
+ WHERE secret IS NOT NULL AND NOT encrypt.is_flagged(secret);  -- expect 0
+```
+
+`ALTER EXTENSION` cannot perform this migration (it has no passphrase and does
+not know which columns are encrypted), so it must be run by an operator with the
+keys loaded. Un-migrated data becomes undecryptable after the legacy path is
+removed and can then only be recovered from backups.
 
 ---
 
@@ -310,7 +351,7 @@ All parameters require **superuser** (`PGC_SUSET`) to change.
 |---|---|---|---|---|
 | `encrypt.enable` | `bool` | `on` | — | Enables or disables column encryption globally. This is independent from the log masking helper functions. |
 | `encrypt.mask_key_log` | `bool` | `on` | — | When enabled, masks known sensitive key-management function calls, including case-variant and schema-qualified forms, in PostgreSQL log messages as a defense-in-depth control. |
-| `encrypt.mask_query_literals` | `bool` | `off` | — | When enabled, masks string literals in PostgreSQL log messages including single-quoted (`'value'` → `'***'`), empty-tag dollar-quoted (`$$value$$` → `$$***$$`), and tagged dollar-quoted (`$tag$value$tag$` → `$tag$***$tag$`) strings. Useful for environments where query logs must not contain any sensitive data. |
+| `encrypt.mask_query_literals` | `bool` | `on` | — | Masks string literals in PostgreSQL log messages including single-quoted (`'value'` → `'***'`), empty-tag dollar-quoted (`$$value$$` → `$$***$$`), and tagged dollar-quoted (`$tag$value$tag$` → `$tag$***$tag$`) strings. Defaults to `on` so plaintext in INSERT/UPDATE statements against encrypted columns does not leak into query logs; set to `off` if you require full query observability and accept the leakage risk. |
 | `encrypt.key_version` | `int` | `1` | `1–32767` | Key version number written into the 2-byte ciphertext header. Increment this when rotating keys to track which version encrypted each value. |
 
 ---
@@ -446,11 +487,13 @@ The v4.0 API uses standard PostgreSQL error messages with SQLSTATE codes:
 | `22023` | `invalid_parameter_value` | encryption key cannot be null or empty | DEK is NULL or empty |
 | `22023` | `invalid_parameter_value` | encryption key must be at least 16 bytes | DEK is too short (use 32 bytes for AES-256) |
 | `22023` | `invalid_parameter_value` | passphrase cannot be null or empty | Passphrase is NULL or empty |
+| `22023` | `invalid_parameter_value` | key length must be at least 16 bytes | `generate_key()` called with fewer than 16 bytes |
 | `28P01` | `invalid_password` | incorrect passphrase | Master passphrase failed to decrypt wrapped key |
 | `28P01` | `invalid_password` | failed to decrypt key version N | Passphrase incorrect for specific key version |
 | `42602` | `invalid_name` | invalid identifier | Schema/table/column name contains invalid characters |
 | `42703` | `undefined_column` | column not found | Target column does not exist |
 | `42809` | `wrong_object_type` | not an encrypted column | Target is not `encrypted_text` or `encrypted_bytea` |
+| `42501` | `insufficient_privilege` | permission denied for table/column | Caller lacks UPDATE (`rotate`) or SELECT (`verify`) on the target; raised by both functions |
 | `0A000` | `feature_not_supported` | encryption must be enabled | Operation attempted with `encrypt.enable = off` |
 | `22000` | `data_exception` | cannot activate expired key | Key's `expires_at` is in the past |
 | `54000` | `program_limit_exceeded` | maximum key version (32767) exceeded | Key version exceeds ciphertext header limit |
